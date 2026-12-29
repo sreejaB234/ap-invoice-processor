@@ -1,6 +1,9 @@
-po_number,vendor_name,item_description,ordered_qty,unit_price,total_po_amount,approved_vendor
-PO-2026-101,Apex Cloud Logistics,Enterprise Freight Routing License,10,450.00,4500.00,True
-PO-2026-102,Vanguard Packaging Co,Corrugated Thermal Containers,500,12.00,6000.00,True
-PO-2026-103,Meridian Security Systems,Biometric Dock Scanners,4,1250.00,5000.00,True
-PO-2026-104,Northstar Office Supply,Thermal Label Rolls,200,8.50,1700.00,True
-PO-2026-105,Unverified Global Traders,Bulk Pallets,100,15.00,1500.00,False
+po_number,vendor_name,vendor_tax_id,gl_code,cost_center,item_description,ordered_qty,received_qty,unit_price,tax_rate_pct,total_po_amount,payment_terms,early_payment_discount_terms,approved_vendor
+PO-2026-101,Apex Cloud Logistics,12-3456789,6100,CC-IT-01,Enterprise Freight Routing License,10,10,450.00,0.00,4500.00,Net 30,2/10 Net 30,True
+PO-2026-102,Vanguard Packaging Co,98-7654321,5200,CC-OPS-02,Corrugated Thermal Containers,240,140,25.00,0.00,6000.00,Net 30,2/10 Net 30,True
+PO-2026-103,Meridian Security Systems,22-3334444,6400,CC-SEC-01,Biometric Dock Scanners,5,4,1500.00,0.00,7500.00,Net 30,2/10 Net 30,True
+PO-2026-104,Northstar Office Supply,33-4445555,5300,CC-ADM-01,Thermal Label Rolls,220,200,8.50,7.00,2000.90,Net 30,2/10 Net 30,True
+PO-2026-105,Unverified Global Traders,00-0000000,5400,CC-WH-03,Bulk Pallets,100,100,15.00,0.00,1500.00,Net 30,None,False
+PO-2026-106,Atlas Managed Services,44-5556666,6200,CC-IT-02,Managed Cloud Operations,30,30,300.00,8.25,9742.50,Net 45,2/10 Net 45,True
+PO-2026-107,Harbor Industrial Components,55-6667777,5500,CC-MFG-04,Precision actuator assemblies,500,400,42.00,0.00,21000.00,Net 30,2/10 Net 30,True
+PO-2026-108,Solstice Consulting Group,66-7778888,6300,CC-PMO-01,Implementation consulting hours,40,40,225.00,5.00,9450.00,Net 30,2/10 Net 30,True
