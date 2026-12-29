@@ -718,10 +718,11 @@ def validate_invoice(
 
 def render_audit_trail(checks):
     classes = {"PASS": "pass", "WARN": "warn", "FAIL": "fail", "INFO": "info"}
-    for rule_name, outcome, detail in checks or []:
+    for number, (rule_name, outcome, detail) in enumerate(checks or [], 1):
+        label = re.sub(r"^\d+\.\s*", "", str(rule_name))
         st.markdown(
             '<div class="audit-row">'
-            f'<strong>{html.escape(str(rule_name))}</strong>'
+            f'<strong>{number}. {html.escape(label)}</strong>'
             f'<span class="audit-outcome {classes.get(outcome, "info")}">{html.escape(str(outcome))}</span>'
             f'<span class="audit-detail">{html.escape(str(detail))}</span></div>',
             unsafe_allow_html=True,
@@ -894,36 +895,32 @@ def render_three_way_match(record):
     po_total = _money(po["total_po_amount"])
     invoice_total = _money(extracted.get("total_amount"))
     rows = [
-        ("Quantity", _money(po["ordered_qty"]), _money(po["received_qty"]), invoice_qty, invoice_qty - _money(po["ordered_qty"]), _money(po["ordered_qty"])),
-        ("Unit Price", po_unit_price, None, invoice_unit_price, invoice_unit_price - po_unit_price, po_unit_price),
-        ("Tax", expected_tax, None, invoice_tax, invoice_tax - expected_tax, expected_tax),
-        ("Total Amount", po_total, None, invoice_total, invoice_total - po_total, po_total),
+        ("Quantity", _money(po["ordered_qty"]), _money(po["received_qty"]), invoice_qty),
+        ("Unit Price", po_unit_price, None, invoice_unit_price),
+        ("Tax", expected_tax, None, invoice_tax),
+        ("Total Amount", po_total, None, invoice_total),
     ]
     table = pd.DataFrame(
         [
             {
                 "Measure": label,
-                "Purchase Order (ERP)": erp,
-                "Goods Receipt (GRN)": grn,
-                "Vendor Invoice": invoice,
-                "Delta": delta,
-                "Delta %": (delta / baseline * 100) if baseline else None,
+                "Purchase Order (ERP)": (
+                    f"{erp:,.2f}" if label == "Quantity" else f"${erp:,.2f}"
+                ),
+                "Goods Receipt (GRN)": (
+                    "—" if grn is None else
+                    f"{grn:,.2f}" if label == "Quantity" else f"${grn:,.2f}"
+                ),
+                "Invoice": (
+                    f"{invoice:,.2f}" if label == "Quantity" else f"${invoice:,.2f}"
+                ),
             }
-            for label, erp, grn, invoice, delta, baseline in rows
+            for label, erp, grn, invoice in rows
         ]
     )
 
-    formatted = table.style.format(
-        {
-            "Purchase Order (ERP)": lambda value: f"${value:,.2f}",
-            "Goods Receipt (GRN)": lambda value: "—" if pd.isna(value) else f"{value:,.2f}",
-            "Vendor Invoice": lambda value: f"${value:,.2f}",
-            "Delta": lambda value: f"${value:+,.2f}",
-            "Delta %": lambda value: "—" if pd.isna(value) else f"{value:+.2f}%",
-        }
-    )
     st.markdown("#### 3-way match · PO vs GRN vs invoice")
-    st.dataframe(formatted, width="stretch", hide_index=True)
+    st.dataframe(table, width="stretch", hide_index=True)
 
 
 def build_vendor_notice(record):
@@ -957,14 +954,26 @@ def build_vendor_notice(record):
 
 
 def render_vendor_notice(record):
+    has_discrepancies = any(
+        outcome in {"WARN", "FAIL"}
+        for _, outcome, _ in record.get("checks", [])
+    ) or bool((record.get("details") or {}).get("issues"))
+    if record.get("status") == "AUTO-APPROVED" and not has_discrepancies:
+        st.info(
+            "No vendor discrepancy notice required — invoice approved for scheduled payment."
+        )
+        return
+
     st.markdown("#### Vendor discrepancy notice · draft")
+    draft = build_vendor_notice(record)
     st.text_area(
         "Review or copy the generated notice",
-        value=build_vendor_notice(record),
+        value=draft,
         height=180,
         key=f"vendor_notice_{record.get('run_id')}",
-        disabled=True,
     )
+    st.markdown("**Copy generated notice**")
+    st.code(draft)
 
 
 def render_workbench(record):
@@ -991,7 +1000,7 @@ def render_workbench(record):
     )
     st.markdown("#### Live processing timeline")
     render_pipeline(record)
-    document_col, comparison_col = st.columns([1, 1], gap="large")
+    document_col, comparison_col = st.columns([0.85, 1.15], gap="large")
     with document_col:
         st.markdown("#### Source invoice")
         render_document_preview(record)
