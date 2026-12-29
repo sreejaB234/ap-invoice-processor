@@ -5,7 +5,6 @@ import os
 import re
 import time
 import uuid
-import zipfile
 from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -39,6 +38,16 @@ DEFAULT_GOVERNANCE_POLICY = {
     "hard_rejection_ceiling_pct": 10.0,
     "strict_grn_quantity_check": True,
 }
+PIPELINE_STAGES = [
+    ("extraction", "Document extraction"),
+    ("integrity", "Invoice and line integrity"),
+    ("duplicate", "Duplicate and PO ledger"),
+    ("vendor", "Vendor verification"),
+    ("three_way", "PO, receipt, and price match"),
+    ("tax_terms", "Tax and payment terms"),
+    ("erp_coding", "ERP coding"),
+    ("decision", "Decision"),
+]
 
 SAMPLE_INVOICES = [
     {
@@ -332,6 +341,7 @@ def validate_invoice(
     history,
     governance_policy=None,
     learned_rules=None,
+    progress_callback=None,
 ):
     policy = {**DEFAULT_GOVERNANCE_POLICY, **(governance_policy or {})}
     vendor_memory = learned_rules or {}
@@ -352,6 +362,17 @@ def validate_invoice(
     po_num = str(extracted.get("po_number") or "").strip()
     vendor = str(extracted.get("vendor_name") or "").strip()
     total = extracted.get("total_amount")
+
+    def report_checks(stage_key, check_names):
+        if not progress_callback:
+            return
+        matching = [check for check in checks if check[0] in check_names]
+        outcome = (
+            "FAIL" if any(check[1] == "FAIL" for check in matching)
+            else "WARN" if any(check[1] == "WARN" for check in matching)
+            else "PASS"
+        )
+        progress_callback(stage_key, outcome, " ".join(check[2] for check in matching))
 
     # 1. Schema, arithmetic, and line-item integrity.
     required_ok = bool(inv_num and po_num and extracted.get("invoice_date") and total is not None)
@@ -390,6 +411,7 @@ def validate_invoice(
         issues.append(f"Invoice arithmetic variance: ${arithmetic_gap:,.2f}.")
     else:
         checks.append(("1. Schema & Math Integrity", "PASS", f"Required fields and invoice arithmetic verified (variance ${arithmetic_gap:,.2f})."))
+    report_checks("integrity", {"1. Line Item Integrity", "1. Schema & Math Integrity"})
     stage_timings["capture"] = round((time.perf_counter() - stage_started) * 1000, 2)
     stage_started = time.perf_counter()
 
@@ -446,6 +468,7 @@ def validate_invoice(
         issues.append(f"Cumulative invoice billing exceeds PO ceiling by ${variances['po_overrun']:,.2f}.")
     else:
         checks.append(("2. Duplicate & Split-Invoice Ledger", "FAIL" if duplicate else "PASS", f"{duplicate_detail} Prior billed ${prior_billed:,.2f} + current ${_money(total):,.2f}; PO balance before invoice ${remaining_before:,.2f}."))
+    report_checks("duplicate", {"2. Duplicate & Split-Invoice Ledger"})
     stage_timings["duplicate"] = round((time.perf_counter() - stage_started) * 1000, 2)
 
     # 3. Vendor master and tax identifier compliance.
@@ -481,6 +504,7 @@ def validate_invoice(
         issues.append("Vendor tax ID does not match the approved vendor master.")
     else:
         checks.append(("3. Vendor Compliance & Tax ID", "PASS", f"Approved vendor and tax ID verified for {vendor}."))
+    report_checks("vendor", {"3. Vendor Compliance & Tax ID"})
     stage_timings["vendor"] = round((time.perf_counter() - stage_started) * 1000, 2)
     stage_started = time.perf_counter()
 
@@ -553,6 +577,7 @@ def validate_invoice(
         "FAIL" if match_hard_reject else "WARN" if match_review_required else "PASS",
         " ".join(match_details),
     ))
+    report_checks("three_way", {"4. 3-Way Match & Price Drift"})
     stage_timings["three_way"] = round((time.perf_counter() - stage_started) * 1000, 2)
     stage_started = time.perf_counter()
 
@@ -609,6 +634,7 @@ def validate_invoice(
         "WARN" if tax_warn or terms_warn else "PASS",
         f"{tax_audit} {terms_audit}",
     ))
+    report_checks("tax_terms", {"5. Tax Rate & Payment Terms"})
     stage_timings["tax_terms"] = round((time.perf_counter() - stage_started) * 1000, 2)
     stage_started = time.perf_counter()
 
@@ -635,7 +661,8 @@ def validate_invoice(
     if po_row is None:
         checks.append(("6. GL Coding & Risk Score", "WARN", "GL code and cost center require manual coding."))
     else:
-        checks.append(("6. GL Coding & Risk Score", "PASS", f"GL {gl_code} · Cost center {cost_center} · Confidence {confidence_score}/100 · Risk {risk_score}/100."))
+        checks.append(("6. GL Coding & Risk Score", "PASS", f"GL {gl_code} · Cost center {cost_center}."))
+    report_checks("erp_coding", {"6. GL Coding & Risk Score"})
     stage_timings["erp_coding"] = round((time.perf_counter() - stage_started) * 1000, 2)
     stage_started = time.perf_counter()
 
@@ -647,6 +674,7 @@ def validate_invoice(
     else:
         summary = "Held for AP specialist review; no automatic payment will be released."
     checks.append(("7. Decision & Exposure", "FAIL" if hard_reject else "WARN" if review_required else "PASS", f"{status}; current ${_money(total):,.2f}, prior billed ${prior_billed:,.2f}, PO ceiling ${po_amount:,.2f}, remaining before current ${remaining_before:,.2f}."))
+    report_checks("decision", {"7. Decision & Exposure"})
     stage_timings["decision"] = round((time.perf_counter() - stage_started) * 1000, 2)
     expected_invoice_amount = qty * po_unit_price + expected_tax
     details = {
@@ -688,16 +716,6 @@ def validate_invoice(
     return status, checks, summary, details
 
 
-def render_status_badge(status):
-    classes = {"AUTO-APPROVED": "approved", "NEEDS REVIEW": "review", "REJECTED": "rejected"}
-    labels = {
-        "AUTO-APPROVED": "TOUCHLESS APPROVED",
-        "NEEDS REVIEW": "EXCEPTION — HUMAN REVIEW",
-        "REJECTED": "BLOCKED — FRAUD/CAP",
-    }
-    st.markdown(f'<span class="status-badge {classes.get(status, "review")}">{html.escape(labels.get(status, status))}</span>', unsafe_allow_html=True)
-
-
 def render_audit_trail(checks):
     classes = {"PASS": "pass", "WARN": "warn", "FAIL": "fail", "INFO": "info"}
     for rule_name, outcome, detail in checks or []:
@@ -708,14 +726,6 @@ def render_audit_trail(checks):
             f'<span class="audit-detail">{html.escape(str(detail))}</span></div>',
             unsafe_allow_html=True,
         )
-
-
-def create_sample_invoice_bundle():
-    bundle = io.BytesIO()
-    with zipfile.ZipFile(bundle, "w", zipfile.ZIP_DEFLATED) as archive:
-        for sample in SAMPLE_INVOICES:
-            archive.writestr(sample["filename"], invoice_as_text(sample["payload"]))
-    return bundle.getvalue()
 
 
 def invoice_as_text(invoice):
@@ -746,15 +756,19 @@ def run_invoice(
     parse_ms=0.0,
     governance_policy=None,
     learned_rules=None,
+    progress_callback=None,
 ):
     if extraction_error:
         status = "NEEDS REVIEW"
         checks = [("1. Document Extraction", "FAIL", extraction_error)]
         summary = "Extraction failed; invoice recorded for AP follow-up."
         details = {"confidence_score": 0, "risk_score": 100, "variances": {}, "issues": [extraction_error], "validation_stage_timings_ms": [0] * 7}
+        if progress_callback:
+            for stage_key, _, _ in PIPELINE_STAGES[1:]:
+                progress_callback(stage_key, "WARN", "Not evaluated because document extraction failed.")
     else:
         status, checks, summary, details = validate_invoice(
-            extracted, po_df, history, governance_policy, learned_rules
+            extracted, po_df, history, governance_policy, learned_rules, progress_callback
         )
     now = datetime.now().astimezone().isoformat(timespec="seconds")
     record = {
@@ -785,7 +799,7 @@ def run_invoice(
 
 def render_document_preview(record):
     extracted = record.get("extracted") or {}
-    items = extracted.get("line_items") or []
+    items = [item for item in (extracted.get("line_items") or []) if isinstance(item, dict)]
     line_html = "".join(
         "<tr>"
         f"<td>{html.escape(str(item.get('description', 'Line item')))}</td>"
@@ -814,33 +828,49 @@ def render_document_preview(record):
     )
 
 
-def render_pipeline(record):
-    timings = record.get("stage_timings_ms") or [0] * 7
-    labels = [
-        ("01", "Capture & OCR", "1. Schema & Math Integrity"),
-        ("02", "Vendor & Tax ID", "3. Vendor Compliance & Tax ID"),
-        ("03", "Duplicate & Fraud", "2. Duplicate & Split-Invoice Ledger"),
-        ("04", "3-Way PO & GRN", "4. 3-Way Match & Price Drift"),
-        ("05", "Tax & Terms Audit", "5. Tax Rate & Payment Terms"),
-        ("06", "ERP Journal Coding", "6. GL Coding & Risk Score"),
-        ("07", "Final Decision", "7. Decision & Exposure"),
-    ]
-    timings = (list(timings) + [0.0] * len(labels))[:len(labels)]
-    check_outcomes = {check[0]: check[1] for check in record.get("checks", [])}
+def render_pipeline(record=None, container=None, progress=None):
+    check_groups = {
+        "extraction": {"1. Document Extraction"},
+        "integrity": {"1. Line Item Integrity", "1. Schema & Math Integrity"},
+        "duplicate": {"2. Duplicate & Split-Invoice Ledger"},
+        "vendor": {"3. Vendor Compliance & Tax ID"},
+        "three_way": {"4. 3-Way Match & Price Drift"},
+        "tax_terms": {"5. Tax Rate & Payment Terms"},
+        "erp_coding": {"6. GL Coding & Risk Score"},
+        "decision": {"7. Decision & Exposure"},
+    }
+    check_map = {check[0]: check for check in (record or {}).get("checks", [])}
     steps = []
-    for (number, label, check_name), timing in zip(labels, timings):
-        state = check_outcomes.get(check_name, "FAIL" if record.get("status") == "NEEDS REVIEW" and number == "01" else "INFO")
-        state_class = {"PASS": "stage-pass", "WARN": "stage-warn", "FAIL": "stage-fail"}.get(state, "stage-pending")
+    for number, (stage_key, label) in enumerate(PIPELINE_STAGES, 1):
+        if progress is not None:
+            state, evidence = progress.get(stage_key, ("WAITING", "Waiting"))
+        else:
+            matching = [check_map[name] for name in check_groups[stage_key] if name in check_map]
+            if matching:
+                state = (
+                    "FAIL" if any(item[1] == "FAIL" for item in matching)
+                    else "WARN" if any(item[1] == "WARN" for item in matching)
+                    else "PASS"
+                )
+                evidence = " ".join(item[2] for item in matching)
+            elif stage_key == "extraction":
+                state, evidence = "PASS", "Invoice fields were extracted and recorded."
+            else:
+                state, evidence = "WARN", "Not evaluated because extraction did not complete."
+        state_class = {
+            "PASS": "stage-pass", "WARN": "stage-warn", "FAIL": "stage-fail",
+            "RUNNING": "stage-running", "WAITING": "stage-waiting",
+        }.get(state, "stage-waiting")
+        state_label = {"PASS": "Pass", "WARN": "Review", "FAIL": "Fail", "RUNNING": "Running", "WAITING": "Waiting"}.get(state, "Waiting")
         steps.append(
-            f'<div class="pipeline-step {state_class}"><span class="step-number">{number}</span>'
-            f'<span>{label}</span><b>{timing:.1f} ms</b></div>',
+            f'<div class="pipeline-step {state_class}">'
+            f'<div class="pipeline-step-head"><span class="step-number">{number:02}</span>'
+            f'<span class="pipeline-state">{state_label}</span></div>'
+            f'<strong>{html.escape(label)}</strong>'
+            f'<span class="pipeline-evidence">{html.escape(str(evidence))}</span></div>'
         )
-    learned_badge = (
-        '<span class="learned-badge">Learned Rule Applied</span>'
-        if record.get("details", {}).get("learned_rule_applied")
-        else ""
-    )
-    st.markdown(f'{learned_badge}<div class="pipeline-grid">{"".join(steps)}</div>', unsafe_allow_html=True)
+    target = container or st
+    target.markdown(f'<div class="pipeline-grid">{"".join(steps)}</div>', unsafe_allow_html=True)
 
 
 def render_three_way_match(record):
@@ -883,12 +913,6 @@ def render_three_way_match(record):
         ]
     )
 
-    def highlight_delta(row):
-        if row["Delta %"] is None:
-            return [""] * len(row)
-        color = "#FEE2E2" if abs(row["Delta %"]) > 10 else "#FEF3C7" if abs(row["Delta %"]) > 2 else "#DCFCE7"
-        return ["", "", "", "", f"background-color: {color}", f"background-color: {color}"]
-
     formatted = table.style.format(
         {
             "Purchase Order (ERP)": lambda value: f"${value:,.2f}",
@@ -897,7 +921,7 @@ def render_three_way_match(record):
             "Delta": lambda value: f"${value:+,.2f}",
             "Delta %": lambda value: "—" if pd.isna(value) else f"{value:+.2f}%",
         }
-    ).apply(highlight_delta, axis=1)
+    )
     st.markdown("#### 3-way match · PO vs GRN vs invoice")
     st.dataframe(formatted, width="stretch", hide_index=True)
 
@@ -911,6 +935,8 @@ def build_vendor_notice(record):
     if not po_matches.empty:
         po_unit_price = _money(po_matches.iloc[0]["unit_price"])
         for item in (record.get("extracted") or {}).get("line_items", []):
+            if not isinstance(item, dict):
+                continue
             invoice_unit_price = _money(item.get("unit_price"))
             drift = ((invoice_unit_price - po_unit_price) / po_unit_price * 100) if po_unit_price else 0
             if abs(drift) > 2:
@@ -941,84 +967,54 @@ def render_vendor_notice(record):
     )
 
 
-def render_erp_journal(record, history):
-    extracted = record.get("extracted") or {}
-    detail = record.get("details", {})
-    subtotal = _money(extracted.get("subtotal"))
-    tax = _money(extracted.get("tax"))
-    total = _money(extracted.get("total_amount"))
-    balanced = abs(subtotal + tax - total) <= MONEY_TOLERANCE
-    st.markdown("#### ERP journal entry preview")
-    journal = [
-        {"Account": f"{detail.get('gl_code') or 'Expense'} · Expense", "Debit": subtotal, "Credit": 0.0},
-    ]
-    if tax:
-        journal.append({"Account": "Tax Input", "Debit": tax, "Credit": 0.0})
-    journal.append({"Account": "Accounts Payable", "Debit": 0.0, "Credit": total})
-    st.dataframe(pd.DataFrame(journal), width="stretch", hide_index=True)
-    if not balanced:
-        st.warning(f"Journal does not balance by ${subtotal + tax - total:,.2f}; ERP sync is disabled.")
-    if record.get("erp_sync_status") == "SYNCED":
-        st.success(f"ERP sync simulation complete · {record.get('erp_sync_reference', 'journal staged')}")
-    elif st.button("Sync to ERP (simulation)", key=f"sync_erp_{record.get('run_id')}", disabled=not balanced):
-        record["erp_sync_status"] = "SYNCED"
-        record["erp_sync_reference"] = f"ERP-SIM-{datetime.now().strftime('%Y%m%d%H%M%S')}"
-        record.setdefault("audit_trail", []).append({
-            "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
-            "action": "Sync to ERP (simulation)",
-            "note": record["erp_sync_reference"],
-        })
-        save_history(history)
-        st.rerun()
-
-
 def render_workbench(record):
     if record is None:
-        st.info("Run a sample, paste invoice text, or upload a PDF to see the live agent workbench.")
+        st.info("Upload an invoice or choose a scenario to start processing.")
         return
-    document_col, pipeline_col = st.columns([1.1, 0.9], gap="large")
+    statuses = {
+        "AUTO-APPROVED": ("Approved", "approved", "Ready for scheduled payment", "AP automation"),
+        "NEEDS REVIEW": ("Needs review", "review", "Verify the flagged invoice details before payment", "AP specialist"),
+        "REJECTED": ("Blocked", "rejected", "Do not pay; resolve the procurement or vendor issue", "AP and procurement"),
+    }
+    verdict, verdict_class, next_action, owner = statuses.get(
+        record.get("status"), ("Needs review", "review", "Verify the invoice details", "AP specialist")
+    )
+    issues = (record.get("details") or {}).get("issues") or []
+    reason = issues[0] if issues else record.get("reasoning", "Decision recorded.")
+    st.markdown(
+        '<section class="verdict-card">'
+        f'<div><span class="status-badge {verdict_class}">{html.escape(verdict)}</span>'
+        f'<h2>{html.escape(str(reason))}</h2></div>'
+        f'<div class="verdict-next"><span>Next action</span><strong>{html.escape(next_action)}</strong>'
+        f'<span>Owner · {html.escape(owner)}</span></div></section>',
+        unsafe_allow_html=True,
+    )
+    st.markdown("#### Live processing timeline")
+    render_pipeline(record)
+    document_col, comparison_col = st.columns([1, 1], gap="large")
     with document_col:
-        st.markdown("#### Source document preview")
+        st.markdown("#### Source invoice")
         render_document_preview(record)
-    with pipeline_col:
-        st.markdown("#### Live execution pipeline")
-        render_pipeline(record)
-        st.markdown("#### Decision explainability")
-        render_status_badge(record["status"])
-        details = record.get("details", {})
-        confidence = int(details.get("confidence_score", 0))
-        st.markdown(f"**Confidence score · {confidence}/100**")
-        st.progress(confidence / 100)
-        st.caption(record.get("reasoning", ""))
-        st.markdown(
-            f'<div class="variance-card"><div>PO Total<strong>${_money(details.get("po_amount")):,.2f}</strong></div>'
-            f'<div>GRN Received Qty<strong>{_money(details.get("grn_received_qty")):g}</strong></div>'
-            f'<div>Prior Billed<strong>${_money(details.get("prior_billed")):,.2f}</strong></div>'
-            f'<div>Current Invoice<strong>${_money(details.get("current_invoice")):,.2f}</strong></div>'
-            f'<div>Net Variance<strong>${_money(details.get("net_variance")):+,.2f}</strong></div>'
-            f'<div>GL / Cost Center<strong>{html.escape(str(details.get("gl_code") or "—"))} / {html.escape(str(details.get("cost_center") or "—"))}</strong></div></div>',
-            unsafe_allow_html=True,
-        )
-        st.caption(f"Remaining PO balance after invoice: ${_money(details.get('remaining_after')):,.2f}")
-        variances = details.get("variances", {})
-        st.caption(
-            "Variance detail — "
-            f"invoice math ${_money(variances.get('invoice_math')):,.2f} · "
-            f"unit price ${_money(variances.get('unit_price')):,.2f} · "
-            f"tax ${_money(variances.get('tax')):,.2f} · "
-            f"PO overrun ${_money(variances.get('po_overrun')):,.2f}"
-        )
+    with comparison_col:
+        st.markdown("#### PO / received / invoiced")
         render_three_way_match(record)
-        with st.expander("7-stage audit & exact variance breakdown", expanded=False):
-            render_audit_trail(record.get("checks", []))
-        if record.get("status") == "AUTO-APPROVED":
-            render_erp_journal(record, history)
-        else:
-            render_vendor_notice(record)
-        if record.get("audit_trail"):
-            with st.expander("Human review audit trail", expanded=False):
-                for entry in record["audit_trail"]:
-                    st.write(f"{entry['timestamp']} · {entry['action']} · {entry['note']}")
+        candidate_pos = (record.get("details") or {}).get("candidate_purchase_orders", [])
+        if candidate_pos:
+            st.markdown("**Suggested purchase orders**")
+            for candidate in candidate_pos:
+                st.write(
+                    f"{candidate['po_number']} · {candidate['vendor_name']} · "
+                    f"PO total ${candidate['po_amount']:,.2f}"
+                )
+    audit_tab, email_tab = st.tabs(["Audit trail", "Vendor email draft"])
+    with audit_tab:
+        render_audit_trail(record.get("checks", []))
+        for entry in record.get("audit_trail", []):
+            st.caption(
+                f"{entry.get('timestamp', '')} · {entry.get('action', '')} · {entry.get('note', '')}"
+            )
+    with email_tab:
+        render_vendor_notice(record)
 
 
 def read_secret(name):
@@ -1031,75 +1027,68 @@ def read_secret(name):
 st.markdown(
     """
     <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
     :root { color-scheme: light; }
-    .stApp { background: #F8FAFC; color: #0F172A; }
-    [data-testid="stHeader"] { background: rgba(248,250,252,.92); }
-    .stButton > button {
-      background-color: #FFFFFF !important;
-      color: #0F172A !important;
-      border: 1px solid #CBD5E1 !important;
+    html, body, [class*="css"] { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    .stApp { background: #F7F7F4; color: #172033; }
+    [data-testid="stHeader"] { background: rgba(247,247,244,.95); }
+    [data-testid="stSidebar"] { background: #111B35; }
+    [data-testid="stSidebar"] * { color: #F8FAFC; }
+    [data-testid="stSidebar"] [data-testid="stBaseButton-secondary"] { background: transparent; border-color: #39445F; }
+    [data-testid="stSidebar"] [data-testid="stBaseButton-primary"] { background: #4F46E5; border-color: #4F46E5; }
+    .block-container { max-width: 1440px; padding-top: 2rem !important; }
+    h1 { font-size: clamp(1.7rem, 3vw, 2.25rem) !important; letter-spacing: -.04em; }
+    h2 { font-size: clamp(1.2rem, 2vw, 1.55rem) !important; letter-spacing: -.025em; }
+    .stButton > button { border-radius: 9px; font-weight: 600; }
+    .stButton > button[kind="primary"], .stButton > button[data-testid="stBaseButton-primary"] {
+      background: #4F46E5 !important; color: #fff !important; border-color: #4F46E5 !important;
     }
-    .stButton > button[kind="primary"],
-    .stButton > button[data-testid="stBaseButton-primary"] {
-      background-color: #0F172A !important;
-      color: #FFFFFF !important;
-      border: 1px solid #0F172A !important;
+    .app-brand { font-size: 1.08rem; line-height: 1.2; font-weight: 700; color: #fff; padding: .6rem .25rem 1.3rem; }
+    .app-brand span { display:block; margin-top:.4rem; font-size:.75rem; font-weight:400; color:#B8C2D8; }
+    .page-header { margin-bottom: 1.25rem; }
+    .page-subtitle { color:#647087; margin-top:-.6rem; }
+    .metric-card, .doc-card, .verdict-card, .pipeline-step {
+      background:#fff; border:1px solid #E5E7EB; border-radius:14px; box-shadow:0 2px 8px rgba(20,30,55,.035);
     }
-    label, [data-testid="stTabs"] button, [data-testid="stFileUploader"] {
-      color: #0F172A !important;
-    }
-    .block-container { max-width: 1500px; padding-top: 2.85rem !important; }
-    h1 { font-size: clamp(1.55rem, 3vw, 2rem) !important; letter-spacing: -.035em; }
-    h2 { font-size: clamp(1.25rem, 2vw, 1.55rem) !important; }
-    h3 { font-size: 1.05rem !important; }
-    .top-header { display:flex; justify-content:space-between; align-items:center; gap:1rem;
-      background:#fff; border:1px solid #E2E8F0; border-radius:12px; padding:.75rem 1rem; margin-bottom:1rem; }
-    .top-brand { font-weight:750; font-size:1rem; color:#0F172A; }
-    .live-pill { border-radius:999px; padding:.35rem .7rem; background:#DCFCE7; color:#166534;
-      font-size:.75rem; font-weight:700; white-space:nowrap; }
-    .status-badge { display:inline-block; padding:.35rem .75rem; border-radius:999px;
-      font-size:.78rem; font-weight:750; letter-spacing:.02em; }
-    .approved,.pass {color:#166534;background:#DCFCE7}.review,.warn {color:#854D0E;background:#FEF3C7}
-    .rejected,.fail {color:#991B1B;background:#FEE2E2}.info {color:#1D4ED8;background:#DBEAFE}
-    .audit-row {display:grid;grid-template-columns:minmax(9rem,1.15fr) auto minmax(10rem,3fr);
-      align-items:start;gap:.65rem;padding:.65rem 0;border-bottom:1px solid #E2E8F0;font-size:.84rem}
-    .audit-outcome {padding:.12rem .45rem;border-radius:999px;font-size:.68rem;font-weight:750}
-    .audit-detail,.muted,.doc-meta {color:#64748B}
-    .doc-card,.metric-card,.variance-card,.pipeline-step {background:#fff;border:1px solid #E2E8F0;
-      border-radius:12px;box-shadow:0 1px 2px rgba(15,23,42,.04)}
-    .doc-card {padding:1.15rem;min-height:320px}
-    .doc-top {display:flex;justify-content:space-between;font-size:.72rem;font-weight:750;color:#475569}
-    .doc-card h3 {margin:.8rem 0 .35rem;color:#0F172A}
-    .doc-meta {font-size:.8rem;line-height:1.6}
-    .invoice-table {width:100%;border-collapse:collapse;margin:1rem 0;font-size:.78rem}
-    .invoice-table th,.invoice-table td {text-align:left;padding:.45rem .25rem;border-bottom:1px solid #E2E8F0}
-    .invoice-table th {color:#64748B;font-size:.7rem}
-    .doc-totals {text-align:right;font-size:.82rem;line-height:1.8}
-    .pipeline-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:.55rem;margin:.55rem 0 1rem}
-    .pipeline-step {display:flex;flex-direction:column;align-items:flex-start;gap:.45rem;padding:.7rem;min-height:96px;font-size:.77rem}
-    .pipeline-step b {margin-top:auto;color:#64748B;font-size:.7rem}
-    .stage-pass {border-color:#BBF7D0}.stage-warn {border-color:#FDE68A}.stage-fail {border-color:#FECACA}
-    .stage-pending {opacity:.72}
-    .step-number {display:grid;place-items:center;width:1.6rem;height:1.6rem;border-radius:50%;
-      background:#EFF6FF;color:#1D4ED8;font-weight:750}
-    .variance-card {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.75rem;padding:.8rem;margin:.7rem 0}
-    .variance-card div {font-size:.72rem;color:#64748B}
-    .variance-card strong {display:block;color:#0F172A;font-size:.95rem;margin-top:.18rem}
-    .metric-card {padding:.95rem 1rem;height:100%}
-    .metric-label {font-size:.75rem;color:#64748B}
-    .metric-value {font-size:1.25rem;font-weight:750;color:#0F172A;margin-top:.25rem}
-    .learned-badge {display:inline-block;padding:.3rem .65rem;margin:.25rem 0;border-radius:999px;
-      color:#1D4ED8;background:#DBEAFE;font-size:.75rem;font-weight:750}
-    div[data-testid="stRadio"] div[role="radiogroup"] {gap:.4rem}
-    div[data-testid="stRadio"] div[role="radiogroup"] label {
-      border:1px solid #E2E8F0;border-radius:999px;background:#fff;padding:.25rem .7rem;
-    }
-    @media(max-width:700px) {
-      .block-container {padding-left:1rem;padding-right:1rem}
-      .audit-row {grid-template-columns:1fr auto}.audit-detail {grid-column:1/-1}
-      .doc-card {padding:.8rem}.variance-card {grid-template-columns:1fr 1fr}
-      .pipeline-grid {grid-template-columns:repeat(2,minmax(0,1fr))}
-    }
+    .metric-card { padding:1.05rem 1.15rem; min-height:108px; }
+    .metric-label { color:#667085; font-size:.78rem; font-weight:500; }
+    .metric-value { color:#172033; font-size:1.55rem; font-weight:700; letter-spacing:-.03em; margin-top:.22rem; }
+    .status-badge { display:inline-block; padding:.32rem .68rem; border-radius:999px; font-size:.74rem; font-weight:700; }
+    .approved { color:#166534; background:#DCFCE7; }
+    .review { color:#854D0E; background:#FEF3C7; }
+    .rejected { color:#991B1B; background:#FEE2E2; }
+    .verdict-card { display:flex; justify-content:space-between; gap:1.5rem; align-items:center; padding:1.15rem 1.35rem; margin:.6rem 0 1.4rem; }
+    .verdict-card h2 { margin:.55rem 0 0; }
+    .verdict-next { min-width:250px; display:flex; flex-direction:column; gap:.3rem; border-left:1px solid #E5E7EB; padding-left:1.25rem; }
+    .verdict-next span { color:#667085; font-size:.75rem; }
+    .verdict-next strong { color:#172033; font-size:.9rem; }
+    .doc-card { padding:1.2rem; min-height:330px; }
+    .doc-top { display:flex; justify-content:space-between; font-size:.72rem; font-weight:700; color:#667085; }
+    .doc-card h3 { margin:.8rem 0 .35rem; color:#172033; }
+    .doc-meta { color:#667085; font-size:.82rem; line-height:1.65; }
+    .invoice-table { width:100%; border-collapse:collapse; margin:1rem 0; font-size:.78rem; }
+    .invoice-table th,.invoice-table td { text-align:left; padding:.5rem .3rem; border-bottom:1px solid #EAECF0; }
+    .invoice-table th { color:#667085; font-size:.7rem; }
+    .doc-totals { text-align:right; font-size:.82rem; line-height:1.8; }
+    .pipeline-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:.65rem; margin:.55rem 0 1.25rem; }
+    .pipeline-step { padding:.78rem .85rem; min-height:125px; display:flex; flex-direction:column; gap:.5rem; }
+    .pipeline-step-head { display:flex; align-items:center; justify-content:space-between; }
+    .step-number { color:#4F46E5; font-size:.74rem; font-weight:700; }
+    .pipeline-state { color:#667085; font-size:.68rem; font-weight:650; text-transform:uppercase; letter-spacing:.04em; }
+    .pipeline-step > strong { color:#172033; font-size:.8rem; }
+    .pipeline-evidence { color:#667085; font-size:.72rem; line-height:1.45; }
+    .stage-pass { border-color:#BBF7D0; }
+    .stage-warn { border-color:#FDE68A; }
+    .stage-fail { border-color:#FECACA; }
+    .stage-running { border-color:#818CF8; box-shadow:0 0 0 2px rgba(79,70,229,.09); }
+    .stage-waiting { opacity:.66; }
+    .audit-row { display:grid; grid-template-columns:minmax(9rem,1.1fr) auto minmax(10rem,3fr); gap:.7rem; align-items:start; padding:.7rem 0; border-bottom:1px solid #EAECF0; font-size:.84rem; }
+    .audit-outcome { padding:.12rem .45rem; border-radius:999px; font-size:.68rem; font-weight:700; }
+    .pass { color:#166534; background:#DCFCE7; }
+    .warn { color:#854D0E; background:#FEF3C7; }
+    .fail { color:#991B1B; background:#FEE2E2; }
+    @media(max-width:850px) { .pipeline-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } .verdict-card { align-items:flex-start; flex-direction:column; } .verdict-next { border-left:0; border-top:1px solid #E5E7EB; padding:1rem 0 0; width:100%; } }
+    @media(max-width:560px) { .pipeline-grid { grid-template-columns:1fr; } .audit-row { grid-template-columns:1fr auto; } .audit-detail { grid-column:1/-1; } }
     </style>
     """,
     unsafe_allow_html=True,
@@ -1108,318 +1097,184 @@ st.markdown(
 openai_key = read_secret("OPENAI_API_KEY")
 gemini_key = read_secret("GEMINI_API_KEY")
 provider, api_key = ("openai", openai_key) if openai_key else (("gemini", gemini_key) if gemini_key else (None, ""))
-if provider:
-    st.sidebar.caption(f"Invoice extraction: {provider.title()} · deterministic AP checks")
-else:
-    st.sidebar.caption("No API key · local parser and all sample scenarios remain available.")
-st.sidebar.markdown("### Governance Policy")
-governance_policy = {
-    "auto_approve_price_tolerance_pct": st.sidebar.slider(
-        "Auto-Approve Price Tolerance (%)",
-        min_value=0.0,
-        max_value=10.0,
-        value=2.0,
-        step=0.5,
-    ),
-    "hard_rejection_ceiling_pct": st.sidebar.slider(
-        "Hard Rejection Ceiling (%)",
-        min_value=2.0,
-        max_value=25.0,
-        value=10.0,
-        step=0.5,
-    ),
-    "strict_grn_quantity_check": st.sidebar.checkbox(
-        "Strict GRN Quantity Check",
-        value=True,
-    ),
-}
-
 po_df = pd.read_csv(PO_FILE, dtype={"vendor_tax_id": str, "po_number": str})
 history = load_history()
 learned_rules = load_learned_rules()
-touchless_count = sum(record.get("status") == "AUTO-APPROVED" for record in history)
-touchless_rate = touchless_count / len(history) * 100 if history else 0.0
-leakage_blocked = sum(
-    _money(record.get("total_amount"))
-    for record in history
-    if record.get("status") == "REJECTED"
-)
-working_capital = sum(
-    _money(record.get("total_amount"))
-    for record in history
-    if record.get("status") in BOOKED_STATUSES
-)
-pending_exceptions = sum(record.get("status") == "NEEDS REVIEW" for record in history)
-st.markdown(
-    '<div class="top-header"><span class="top-brand">Autonomous AP &amp; 3-Way Match Engine</span>'
-    '<span class="live-pill">● Touchless Engine Active</span></div>',
-    unsafe_allow_html=True,
-)
-kpi_columns = st.columns(4)
-kpis = [
-    ("Touchless STP Rate", f"{touchless_rate:.1f}%", f"{touchless_count} of {len(history)} invoices"),
-    ("AP Spend Leakage Blocked", f"${leakage_blocked:,.2f}", "Rejected invoice exposure"),
-    ("Working Capital Committed", f"${working_capital:,.2f}", "Approved + pending review"),
-    ("Pending Exceptions", str(pending_exceptions), "Awaiting AP manager"),
-]
-for column, (label, value, note) in zip(kpi_columns, kpis):
-    with column:
-        st.markdown(
-            f'<div class="metric-card"><div class="metric-label">{label}</div>'
-            f'<div class="metric-value">{value}</div><div class="metric-label">{note}</div></div>',
-            unsafe_allow_html=True,
-        )
-st.write("")
-tab1, tab2, tab3 = st.tabs([
-    "1. Unified Invoice Inbox & Live Processor",
-    "2. Audit Ledger & Exception Resolution Queue",
-    "3. ERP Master Data & Working Capital",
-])
 
-with tab1:
-    st.markdown("### Unified invoice inbox")
-    st.caption("Upload a PDF, paste raw invoice text, or run one of six production-style scenarios. Every run is persisted.")
-    scenario_heading, batch_column = st.columns([3, 1])
-    scenario_heading.markdown("#### One-click sample scenarios")
-    if batch_column.button("Run Full Batch Queue (All 6 Invoices)", type="primary", width="stretch"):
-        for sample in SAMPLE_INVOICES:
-            started = time.perf_counter()
-            run_invoice(
-                sample["payload"],
-                sample["filename"],
-                "Built-in batch scenario",
-                history,
-                parse_ms=round((time.perf_counter() - started) * 1000, 2),
-                governance_policy=governance_policy,
-                learned_rules=learned_rules,
-            )
-        st.rerun()
-    for row_start in range(0, len(SAMPLE_INVOICES), 3):
-        columns = st.columns(3)
-        for col, sample_index in zip(columns, range(row_start, min(row_start + 3, len(SAMPLE_INVOICES)))):
-            sample = SAMPLE_INVOICES[sample_index]
-            with col:
-                if st.button(sample["title"], key=f"sample_{sample_index}", width="stretch"):
-                    start = time.perf_counter()
-                    run_invoice(
-                        sample["payload"],
-                        sample["filename"],
-                        "Built-in scenario",
-                        history,
-                        parse_ms=round((time.perf_counter() - start) * 1000, 2),
-                        governance_policy=governance_policy,
-                        learned_rules=learned_rules,
-                    )
-                    st.rerun()
-
-    with st.expander("Download sample invoices"):
-        st.download_button("Download all 6 sample invoices", create_sample_invoice_bundle(), "ap_sample_invoices.zip", "application/zip")
+if "active_page" not in st.session_state:
+    st.session_state["active_page"] = "Process"
+with st.sidebar:
+    st.markdown('<div class="app-brand">AP Invoice Review<span>From source document to decision</span></div>', unsafe_allow_html=True)
+    for page_name in ("Process", "Dashboard", "Purchase Orders"):
+        if st.button(page_name, key=f"nav_{page_name}", type="primary" if st.session_state["active_page"] == page_name else "secondary", width="stretch"):
+            st.session_state["active_page"] = page_name
+            st.rerun()
     st.divider()
-    st.markdown("### Process an invoice")
-    input_col, source_col = st.columns([1.2, 0.8])
-    with input_col:
-        raw_text = st.text_area("Paste raw invoice text", height=210, placeholder="Vendor: ...\nInvoice Number: ...\nPO Number: ...")
-        uploaded = st.file_uploader("Or upload a PDF invoice", type=["pdf"])
-        process_clicked = st.button("Run AP validation", type="primary", width="stretch")
-    with source_col:
-        st.markdown("#### Extraction mode")
-        st.write(f"AI provider: **{provider.title()}**" if provider else "**No-key local parser**")
-        st.caption("OpenAI and Gemini remain supported. With no key, pasted text and text-based PDFs use local parsing; extraction gaps are routed to review.")
-        st.caption("Every submitted source is written to runs_history.json, including extraction failures.")
-    if process_clicked:
-        source = "PDF upload" if uploaded else "Pasted text"
-        filename = uploaded.name if uploaded else "pasted_invoice.txt"
-        extraction_error = None
-        extracted = {}
-        started = time.perf_counter()
+    st.caption(f"Extraction · {provider.title()}" if provider else "Extraction · local parser")
+    st.markdown("#### Decision policy")
+    governance_policy = {
+        "auto_approve_price_tolerance_pct": st.slider("Price tolerance (%)", 0.0, 10.0, 2.0, 0.5),
+        "hard_rejection_ceiling_pct": st.slider("Hard price limit (%)", 2.0, 25.0, 10.0, 0.5),
+        "strict_grn_quantity_check": st.checkbox("Strict received-quantity check", True),
+    }
+
+st.markdown('<div class="page-header"><h1>Invoice processing</h1><div class="page-subtitle">Document capture, deterministic review, and a clear next step.</div></div>', unsafe_allow_html=True)
+
+
+def start_live_progress(container):
+    progress = {stage_key: ("WAITING", "Waiting") for stage_key, _ in PIPELINE_STAGES}
+    render_pipeline(container=container, progress=progress)
+
+    def update(stage_key, outcome, evidence):
+        progress[stage_key] = (outcome, evidence)
+        position = next(index for index, stage in enumerate(PIPELINE_STAGES) if stage[0] == stage_key)
+        if position + 1 < len(PIPELINE_STAGES):
+            following = PIPELINE_STAGES[position + 1][0]
+            if progress[following][0] == "WAITING":
+                progress[following] = ("RUNNING", "In progress")
+        render_pipeline(container=container, progress=progress)
+
+    progress["extraction"] = ("RUNNING", "Reading invoice fields")
+    render_pipeline(container=container, progress=progress)
+    return update
+
+
+def process_source(filename, source, uploaded_file=None, pasted_text="", sample_payload=None):
+    st.session_state["open_run_id"] = None
+    timeline = st.empty()
+    update_progress = start_live_progress(timeline)
+    extracted = sample_payload or {}
+    extraction_error = None
+    if sample_payload is not None:
+        update_progress("extraction", "PASS", "Scenario fields loaded for deterministic validation.")
+    else:
         try:
-            pdf_bytes = uploaded.getvalue() if uploaded else None
-            document_text = extract_pdf_text(io.BytesIO(pdf_bytes)) if uploaded else raw_text.strip()
-            if uploaded and gemini_key:
+            pdf_bytes = uploaded_file.getvalue() if uploaded_file else None
+            document_text = extract_pdf_text(io.BytesIO(pdf_bytes)) if uploaded_file else pasted_text.strip()
+            if uploaded_file and gemini_key:
                 extracted = llm_extract_invoice(document_text, "gemini", gemini_key, pdf_bytes=pdf_bytes)
+                extraction_evidence = "Gemini extracted fields from the PDF document."
             elif not document_text:
                 extraction_error = (
                     "Scanned PDF has no readable text and GEMINI_API_KEY is not configured; "
                     "the invoice was routed to review."
-                    if uploaded else "No readable invoice text was provided or extracted."
+                    if uploaded_file else "No readable invoice text was provided."
                 )
+                extraction_evidence = extraction_error
             elif provider:
                 extracted = llm_extract_invoice(document_text, provider, api_key)
+                extraction_evidence = f"{provider.title()} extracted invoice fields."
             else:
                 extracted = parse_invoice_text(document_text)
+                extraction_evidence = "Local text parser extracted the available invoice fields."
+            update_progress("extraction", "FAIL" if extraction_error else "PASS", extraction_evidence)
         except (APIError, PdfReadError, URLError, ValueError, RuntimeError, OSError, json.JSONDecodeError) as exc:
             extraction_error = f"Document extraction failed: {exc}"
-        parse_ms = (time.perf_counter() - started) * 1000
-        run_invoice(
-            extracted,
-            filename,
-            source,
-            history,
-            extraction_error,
-            parse_ms,
-            governance_policy,
-            learned_rules,
-        )
-        if extraction_error:
-            st.error(extraction_error)
-        st.rerun()
+            update_progress("extraction", "FAIL", extraction_error)
+    run_invoice(
+        extracted,
+        filename,
+        source,
+        history,
+        extraction_error,
+        governance_policy=governance_policy,
+        learned_rules=learned_rules,
+        progress_callback=update_progress,
+    )
+    st.rerun()
 
-    latest = next((record for record in history if record.get("run_id") == st.session_state.get("latest_run_id")), None)
+if st.session_state["active_page"] == "Process":
+    st.markdown("### Start with a source invoice")
+    sample_titles = ["Choose a scenario"] + [sample["title"] for sample in SAMPLE_INVOICES]
+    selected_scenario = st.selectbox("Try a scenario", sample_titles)
+    scenario_col, upload_col = st.columns([1, 2], gap="large")
+    with scenario_col:
+        if st.button("Run selected scenario", type="primary", disabled=selected_scenario == sample_titles[0], width="stretch"):
+            sample = next(sample for sample in SAMPLE_INVOICES if sample["title"] == selected_scenario)
+            process_source(sample["filename"], "Built-in scenario", sample_payload=sample["payload"])
+    with upload_col:
+        uploaded = st.file_uploader("Upload an invoice PDF", type=["pdf"], label_visibility="visible")
+        if st.button("Process PDF", type="primary", disabled=uploaded is None, width="stretch"):
+            process_source(uploaded.name, "PDF upload", uploaded_file=uploaded)
+    with st.expander("Paste invoice text", expanded=False):
+        raw_text = st.text_area("Invoice text", height=170, placeholder="Vendor: ...\nInvoice Number: ...\nPO Number: ...")
+        if st.button("Process pasted text", disabled=not raw_text.strip()):
+            process_source("pasted_invoice.txt", "Pasted text", pasted_text=raw_text)
+    latest_id = st.session_state.get("latest_run_id")
+    selected_id = st.session_state.get("open_run_id")
+    if selected_id:
+        latest_id = selected_id
+    latest = next((record for record in history if record.get("run_id") == latest_id), None)
     if latest is None and history:
         latest = history[0]
     render_workbench(latest)
-
-with tab2:
-    st.markdown("### Audit ledger & exception resolution queue")
-    memory_header, reset_memory_column = st.columns([3, 1])
-    memory_header.markdown("#### Learned Agent Memory")
-    memory_records = list(learned_rules.values())
-    if memory_records:
-        memory_rows = [
-            {
-                "Vendor": rule.get("vendor_name", "Unknown"),
-                "Vendor Tax ID": rule.get("vendor_tax_id", ""),
-                "Learned Price Tolerance": f"{_money(rule.get('max_price_drift_pct')):.2f}%",
-                "Approved Terms": ", ".join(rule.get("approved_payment_terms", [])) or "—",
-                "Learned From": rule.get("learned_from_invoice", ""),
-                "Last Updated": rule.get("learned_at", ""),
-            }
-            for rule in memory_records
-        ]
-        memory_header.dataframe(pd.DataFrame(memory_rows), width="stretch", hide_index=True)
+elif st.session_state["active_page"] == "Dashboard":
+    st.markdown("### Processing overview")
+    processed = len(history)
+    approved_count = sum(record.get("status") == "AUTO-APPROVED" for record in history)
+    approved_pct = approved_count / processed * 100 if processed else 0.0
+    blocked_value = sum(_money(record.get("total_amount")) for record in history if record.get("status") == "REJECTED")
+    waiting_review = sum(record.get("status") == "NEEDS REVIEW" for record in history)
+    metric_cols = st.columns(4)
+    metrics = [
+        ("Processed", str(processed)),
+        ("Auto-approved", f"{approved_pct:.1f}%"),
+        ("Value blocked", f"${blocked_value:,.2f}"),
+        ("Waiting for review", str(waiting_review)),
+    ]
+    for col, (label, value) in zip(metric_cols, metrics):
+        col.markdown(f'<div class="metric-card"><div class="metric-label">{html.escape(label)}</div><div class="metric-value">{html.escape(value)}</div></div>', unsafe_allow_html=True)
+    st.markdown("### Run history")
+    search = st.text_input("Search by invoice, vendor, PO, or status")
+    visible = [record for record in history if search.casefold() in " ".join(str(record.get(key, "")) for key in ("invoice_number", "vendor_name", "po_number", "status")).casefold()]
+    history_rows = [
+        {
+            "Date": record.get("timestamp", ""),
+            "Invoice": record.get("invoice_number", ""),
+            "Vendor": record.get("vendor_name", ""),
+            "PO": record.get("po_number", ""),
+            "Amount": f"${_money(record.get('total_amount')):,.2f}",
+            "Status": {"AUTO-APPROVED": "Approved", "NEEDS REVIEW": "Needs review", "REJECTED": "Blocked"}.get(record.get("status"), record.get("status", "")),
+        }
+        for record in visible
+    ]
+    if history_rows:
+        st.dataframe(pd.DataFrame(history_rows), width="stretch", hide_index=True)
+        selected_run = st.selectbox(
+            "Open a run",
+            options=[record["run_id"] for record in visible],
+            format_func=lambda run_id: next(
+                f"{record.get('invoice_number')} · {record.get('vendor_name')} · ${_money(record.get('total_amount')):,.2f}"
+                for record in visible if record["run_id"] == run_id
+            ),
+        )
+        if st.button("Open selected run", type="primary"):
+            st.session_state["open_run_id"] = selected_run
+            st.session_state["latest_run_id"] = selected_run
+            st.session_state["active_page"] = "Process"
+            st.rerun()
     else:
-        memory_header.info("No vendor exceptions have been taught to the agent yet.")
-    if reset_memory_column.button("Reset demo data"):
+        st.info("No matching invoice runs.")
+    st.divider()
+    if st.button("Reset demo data"):
         st.session_state["confirm_demo_reset"] = True
     if st.session_state.get("confirm_demo_reset"):
-        st.warning("This will clear all invoice run history and learned vendor rules.")
+        st.warning("This clears run history and learned vendor rules.")
         confirm_col, cancel_col = st.columns(2)
-        if confirm_col.button("Confirm reset demo data", type="primary"):
+        if confirm_col.button("Confirm reset", type="primary"):
             save_history([])
             save_learned_rules({})
             st.session_state["latest_run_id"] = None
+            st.session_state["open_run_id"] = None
             st.session_state["confirm_demo_reset"] = False
             st.rerun()
         if cancel_col.button("Cancel reset"):
             st.session_state["confirm_demo_reset"] = False
             st.rerun()
-
-    audit_export = [
-        {
-            "timestamp": record.get("timestamp"),
-            "invoice_number": record.get("invoice_number"),
-            "vendor_name": record.get("vendor_name"),
-            "vendor_tax_id": record.get("vendor_tax_id"),
-            "po_number": record.get("po_number"),
-            "total_amount": record.get("total_amount"),
-            "status": record.get("status"),
-            "reasoning": record.get("reasoning"),
-            "learned_rule_applied": record.get("details", {}).get("learned_rule_applied", False),
-            "governance_policy": json.dumps(record.get("details", {}).get("governance_policy", {}), ensure_ascii=False),
-            "checks": json.dumps(record.get("checks", []), ensure_ascii=False),
-            "audit_trail": json.dumps(record.get("audit_trail", []), ensure_ascii=False),
-        }
-        for record in history
-    ]
-    audit_csv = pd.DataFrame(audit_export).to_csv(index=False).encode("utf-8")
-    st.download_button(
-        "Download Audit Report (CSV)",
-        data=audit_csv,
-        file_name="ap_audit_report.csv",
-        mime="text/csv",
-    )
-    st.markdown("#### Status breakdown")
-    status_counts = pd.Series({status: sum(record.get("status") == status for record in history) for status in ["AUTO-APPROVED", "NEEDS REVIEW", "REJECTED"]}, name="Invoices")
-    st.bar_chart(status_counts)
-
-    if history:
-        status_options = ["All", "Touchless Approved", "Exception Queue", "Blocked"]
-        internal_status = {
-            "All": None,
-            "Touchless Approved": "AUTO-APPROVED",
-            "Exception Queue": "NEEDS REVIEW",
-            "Blocked": "REJECTED",
-        }
-        filter_col, search_col = st.columns([1, 2])
-        selected_status = filter_col.radio("Filter invoices", status_options, horizontal=True, label_visibility="collapsed")
-        search_value = search_col.text_input("Search invoice, vendor, or PO")
-        visible = [
-            record for record in history
-            if (internal_status[selected_status] is None or record.get("status") == internal_status[selected_status])
-            and search_value.casefold() in " ".join(str(record.get(key, "")) for key in ["invoice_number", "vendor_name", "po_number"]).casefold()
-        ]
-        display_status = {
-            "AUTO-APPROVED": "TOUCHLESS APPROVED",
-            "NEEDS REVIEW": "EXCEPTION — HUMAN REVIEW",
-            "REJECTED": "BLOCKED — FRAUD/CAP",
-        }
-        ledger_columns = ["timestamp", "invoice_number", "vendor_name", "po_number", "total_amount", "status", "reasoning"]
-        ledger_rows = []
-        for item in visible:
-            row = {key: item.get(key, "") for key in ledger_columns}
-            row["status"] = display_status.get(item.get("status"), item.get("status", ""))
-            ledger_rows.append(row)
-        st.dataframe(pd.DataFrame(ledger_rows), width="stretch", hide_index=True)
-
-        review_records = [record for record in history if record.get("status") == "NEEDS REVIEW"]
-        st.markdown("#### Exception resolution · AP manager")
-        if review_records:
-            selected_id = st.selectbox("Select invoice for review", options=[record["run_id"] for record in review_records], format_func=lambda record_id: next(f"{record.get('invoice_number')} · {record.get('vendor_name')} · ${_money(record.get('total_amount')):,.2f}" for record in review_records if record["run_id"] == record_id))
-            audit_note = st.text_area("Reviewer audit note", key="review_audit_note")
-            approve_col, reject_col = st.columns(2)
-            teach_memory = approve_col.checkbox(
-                "Teach agent: remember this tolerance/term exception for future invoices from this vendor",
-                key=f"teach_vendor_{selected_id}",
-            )
-            if approve_col.button("Approve with Override", type="primary"):
-                if not audit_note.strip():
-                    st.error("Enter an audit note before approving an override.")
-                else:
-                    selected = next(record for record in history if record["run_id"] == selected_id)
-                    learned = False
-                    if teach_memory:
-                        try:
-                            learn_from_review(selected, audit_note.strip(), learned_rules)
-                            save_learned_rules(learned_rules)
-                        except ValueError as exc:
-                            st.error(str(exc))
-                        else:
-                            learned = True
-                            selected.setdefault("audit_trail", []).append({
-                                "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
-                                "action": "Learned vendor exception",
-                                "note": audit_note.strip(),
-                            })
-                    if not teach_memory or learned:
-                        selected["status"] = "AUTO-APPROVED"
-                        selected.setdefault("audit_trail", []).append({"timestamp": datetime.now().astimezone().isoformat(timespec="seconds"), "action": "Approve with Override", "note": audit_note.strip()})
-                        selected["reasoning"] = "Human reviewer approved override. " + selected.get("reasoning", "")
-                        save_history(history)
-                        st.rerun()
-            if reject_col.button("Reject & Notify Vendor"):
-                if not audit_note.strip():
-                    st.error("Enter an audit note before confirming rejection.")
-                else:
-                    selected = next(record for record in history if record["run_id"] == selected_id)
-                    selected["status"] = "REJECTED"
-                    selected["vendor_notice_status"] = "DRAFTED · NOT SENT"
-                    selected.setdefault("audit_trail", []).append({
-                        "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
-                        "action": "Reject & Notify Vendor",
-                        "note": audit_note.strip() + " Vendor notice drafted; email delivery is not configured.",
-                    })
-                    selected["reasoning"] = "Human reviewer confirmed rejection. " + selected.get("reasoning", "")
-                    save_history(history)
-                    st.rerun()
-        else:
-            st.info("No invoices are waiting for human review.")
-    else:
-        st.info("No runs logged yet. Start with one of the built-in scenarios.")
-
-with tab3:
-    st.markdown("### ERP master data & working capital")
-    st.caption("Live remaining PO balances include approved and pending-review invoices; rejected invoices do not consume commitment.")
-    search_po = st.text_input("Search purchase orders, vendors, tax IDs, or cost centers")
+else:
+    st.markdown("### Purchase orders")
+    st.caption("Purchase-order master data with booked invoice balances and goods-received status.")
+    search_po = st.text_input("Search POs, vendors, tax IDs, or cost centers")
     billed_by_po = {
         str(row["po_number"]): sum(
             _money(record.get("total_amount"))
@@ -1440,4 +1295,3 @@ with tab3:
         mask = master.astype(str).apply(lambda column: column.str.contains(search_po, case=False, na=False)).any(axis=1)
         master = master[mask]
     st.dataframe(master, width="stretch", hide_index=True)
-    st.caption("Includes approved vendor tax IDs, GRN receipt status, and early-payment terms such as 2/10 Net 30.")

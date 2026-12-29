@@ -9,7 +9,7 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-The console includes six one-click invoice scenarios, PDF upload, raw-text paste, an exception review queue, ERP journal previews, simulated ERP sync, vendor discrepancy drafts, and live PO balances.
+The interface has three pages: Process for PDF/scenario/text input and the live decision timeline, Dashboard for metrics and searchable run history, and Purchase Orders for searchable master data and booked balances. Processed invoices include a source preview, PO/receipt/invoice comparison, audit trail, and vendor email draft.
 
 For AI-assisted extraction, configure `GEMINI_API_KEY` or `OPENAI_API_KEY` in Streamlit Secrets. PDF uploads use Gemini inline PDF data when `GEMINI_API_KEY` is configured; `GEMINI_MODEL` optionally selects the Gemini model and defaults to `gemini-3.8-flash`. Without keys, pasted text, text-based PDFs, and built-in scenarios use the local parser. A scanned PDF without Gemini credentials is sent to review with an extraction message.
 
