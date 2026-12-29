@@ -776,6 +776,20 @@ st.markdown(
     :root { color-scheme: light; }
     .stApp { background: #F8FAFC; color: #0F172A; }
     [data-testid="stHeader"] { background: rgba(248,250,252,.92); }
+    .stButton > button {
+      background-color: #FFFFFF !important;
+      color: #0F172A !important;
+      border: 1px solid #CBD5E1 !important;
+    }
+    .stButton > button[kind="primary"],
+    .stButton > button[data-testid="stBaseButton-primary"] {
+      background-color: #0F172A !important;
+      color: #FFFFFF !important;
+      border: 1px solid #0F172A !important;
+    }
+    label, [data-testid="stTabs"] button, [data-testid="stFileUploader"] {
+      color: #0F172A !important;
+    }
     .block-container { max-width: 1500px; padding-top: 1.25rem; }
     h1 { font-size: clamp(1.55rem, 3vw, 2rem) !important; letter-spacing: -.035em; }
     h2 { font-size: clamp(1.25rem, 2vw, 1.55rem) !important; }
