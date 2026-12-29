@@ -1,0 +1,7 @@
+.env
+.env.*
+**/secrets.toml
+runs_history.json
+learned_rules.json
+__pycache__/
+.pytest_cache/

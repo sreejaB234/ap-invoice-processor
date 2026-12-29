@@ -17,14 +17,23 @@ from openai import APIError, OpenAI
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 from streamlit.errors import StreamlitSecretNotFoundError
+from rules import (
+    BOOKED_STATUSES,
+    MONEY_TOLERANCE,
+    build_gemini_payload,
+    find_duplicate,
+    line_item_subtotal,
+    line_item_variance,
+    prior_billed_quantity,
+    quantity_exceeds,
+    suggest_purchase_orders,
+)
 
 st.set_page_config(page_title="Enterprise AP Agent Console", layout="wide")
 
 HISTORY_FILE = Path("runs_history.json")
 LEARNED_RULES_FILE = Path("learned_rules.json")
 PO_FILE = Path("purchase_orders.csv")
-BOOKED_STATUSES = {"AUTO-APPROVED", "NEEDS REVIEW"}
-MONEY_TOLERANCE = 0.01
 DEFAULT_GOVERNANCE_POLICY = {
     "auto_approve_price_tolerance_pct": 2.0,
     "hard_rejection_ceiling_pct": 10.0,
@@ -222,7 +231,7 @@ def extract_pdf_text(uploaded_file):
     return "\n".join(page.extract_text() or "" for page in reader.pages).strip()
 
 
-def llm_extract_invoice(raw_text, provider, api_key):
+def llm_extract_invoice(raw_text, provider, api_key, pdf_bytes=None):
     prompt = f"""
 Extract these fields from the supplied invoice and return only valid JSON:
 vendor_name, vendor_tax_id, invoice_number, invoice_date, po_number, subtotal,
@@ -246,15 +255,11 @@ Invoice text:
             raise ValueError("OpenAI returned an empty invoice extraction.")
         return json.loads(content)
 
+    model = read_secret("GEMINI_MODEL") or "gemini-3.8-flash"
     request = Request(
         "https://generativelanguage.googleapis.com/v1beta/models/"
-        "gemini-2.5-flash:generateContent",
-        data=json.dumps(
-            {
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"responseMimeType": "application/json", "temperature": 0},
-            }
-        ).encode("utf-8"),
+        f"{model}:generateContent",
+        data=json.dumps(build_gemini_payload(prompt, pdf_bytes)).encode("utf-8"),
         headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
         method="POST",
     )
@@ -348,7 +353,7 @@ def validate_invoice(
     vendor = str(extracted.get("vendor_name") or "").strip()
     total = extracted.get("total_amount")
 
-    # 1. Schema and arithmetic integrity.
+    # 1. Schema, arithmetic, and line-item integrity.
     required_ok = bool(inv_num and po_num and extracted.get("invoice_date") and total is not None)
     date_value = str(extracted.get("invoice_date") or "")
     try:
@@ -358,6 +363,23 @@ def validate_invoice(
         date_ok = False
     arithmetic_gap = _money(extracted.get("subtotal")) + _money(extracted.get("tax")) - _money(total)
     variances["invoice_math"] = round(arithmetic_gap, 2)
+    line_subtotal = line_item_subtotal(extracted.get("line_items"))
+    line_variance = line_item_variance(extracted.get("line_items"), extracted.get("subtotal"))
+    if line_subtotal is None:
+        checks.append(("1. Line Item Integrity", "WARN", "No usable line items were provided; subtotal cannot be verified."))
+        review_required = True
+        issues.append("Invoice has no line items.")
+    elif extracted.get("subtotal") is None:
+        checks.append(("1. Line Item Integrity", "WARN", "Invoice subtotal is missing; line items cannot be reconciled."))
+        review_required = True
+        issues.append("Invoice subtotal is missing.")
+    elif line_variance is not None and abs(line_variance) > MONEY_TOLERANCE:
+        line_gap = round(line_variance, 2)
+        checks.append(("1. Line Item Integrity", "WARN", f"Line items total ${line_subtotal:,.2f}, differing from subtotal by ${line_gap:,.2f}."))
+        review_required = True
+        issues.append(f"Line-item subtotal variance: ${line_gap:,.2f}.")
+    else:
+        checks.append(("1. Line Item Integrity", "PASS", f"Line items total ${line_subtotal:,.2f} and match the invoice subtotal."))
     if not required_ok or not date_ok:
         checks.append(("1. Schema & Math Integrity", "WARN", "Missing required invoice fields or invalid invoice date."))
         review_required = True
@@ -372,13 +394,24 @@ def validate_invoice(
     stage_started = time.perf_counter()
 
     # 2. Duplicate and split-invoice controls.
-    duplicate = any(str(row.get("invoice_number", "")).strip().casefold() == inv_num.casefold() for row in history)
-    if duplicate and inv_num:
+    duplicate_match = find_duplicate(extracted, history)
+    duplicate = bool(duplicate_match and duplicate_match["kind"] == "exact")
+    possible_duplicate = bool(duplicate_match and duplicate_match["kind"] == "possible")
+    if duplicate:
         hard_reject = True
-        issues.append("Exact duplicate invoice number blocked.")
-    duplicate_detail = f"Invoice {inv_num} already exists in the run ledger." if duplicate and inv_num else "No exact duplicate invoice number found."
+        issues.append("Exact duplicate invoice number for this vendor blocked.")
+    elif possible_duplicate:
+        review_required = True
+        issues.append("Possible duplicate: same vendor, PO, amount, and invoice date under a different invoice number.")
+    prior_number = duplicate_match["record"].get("invoice_number") if duplicate_match else None
+    duplicate_detail = (
+        f"Invoice {inv_num} already exists for this vendor as {prior_number}."
+        if duplicate else
+        f"Possible duplicate of {prior_number}: same vendor, PO, amount, and date."
+        if possible_duplicate else "No exact or possible duplicate found."
+    )
 
-    po_matches = po_df[po_df["po_number"].astype(str) == po_num]
+    po_matches = po_df[po_df["po_number"].astype(str) == po_num] if po_num else po_df.iloc[0:0]
     po_row = po_matches.iloc[0] if not po_matches.empty else None
     prior_billed = sum(
         _money(row.get("total_amount"))
@@ -389,10 +422,24 @@ def validate_invoice(
     po_amount = _money(po_row["total_po_amount"]) if po_row is not None else 0.0
     remaining_before = po_amount - prior_billed
     variances["po_overrun"] = round(max(0.0, cumulative - po_amount), 2)
+    details_candidates = []
     if po_row is None:
+        candidate_pos = suggest_purchase_orders(extracted, po_df)
+        candidate_detail = (
+            " Likely candidates by vendor tax ID and amount: "
+            + ", ".join(
+                f"{item['po_number']} (${item['po_amount']:,.2f} PO; "
+                f"${item['amount_difference']:,.2f} below PO total)"
+                for item in candidate_pos
+            )
+            if candidate_pos else " No likely PO candidates matched vendor tax ID and amount."
+        )
         checks.append(("2. Duplicate & Split-Invoice Ledger", "FAIL" if duplicate else "WARN", f"{duplicate_detail} PO {po_num or '(missing)'} was not found; billed balance cannot be calculated."))
+        if not po_num:
+            checks[-1] = ("2. Duplicate & Split-Invoice Ledger", "FAIL" if duplicate else "WARN", checks[-1][2] + candidate_detail)
+            details_candidates = candidate_pos
         review_required = True
-        issues.append("Purchase order reference could not be matched.")
+        issues.append("Purchase order reference could not be matched." if po_num else "PO number is missing; a candidate must be verified by AP.")
     elif variances["po_overrun"] > MONEY_TOLERANCE:
         checks.append(("2. Duplicate & Split-Invoice Ledger", "FAIL", f"{duplicate_detail} Prior billed ${prior_billed:,.2f} + current ${_money(total):,.2f} = ${cumulative:,.2f}, exceeding PO by ${variances['po_overrun']:,.2f}."))
         hard_reject = True
@@ -440,6 +487,8 @@ def validate_invoice(
     # 4. PO/receipt/invoice quantity and unit-price match.
     line_items = [item for item in (extracted.get("line_items") or []) if isinstance(item, dict)]
     qty = sum(_money(item.get("qty")) for item in line_items)
+    prior_billed_qty = prior_billed_quantity(history, po_num)
+    cumulative_qty = prior_billed_qty + qty
     po_qty = _money(po_row["ordered_qty"]) if po_row is not None else 0.0
     received_qty = _money(po_row["received_qty"]) if po_row is not None else 0.0
     po_unit_price = _money(po_row["unit_price"]) if po_row is not None else 0.0
@@ -460,16 +509,25 @@ def validate_invoice(
         match_details.append("Line quantity, receipt, or PO could not be verified.")
         match_review_required = True
         issues.append("3-way quantity match requires human review.")
-    elif qty > po_qty:
-        match_details.append(f"Invoiced quantity {qty:g} exceeds ordered quantity {po_qty:g}.")
+    elif quantity_exceeds(prior_billed_qty, qty, po_qty):
+        match_details.append(
+            f"Prior billed quantity {prior_billed_qty:g} + current {qty:g} = {cumulative_qty:g}, "
+            f"exceeding ordered quantity {po_qty:g}."
+        )
         match_hard_reject = True
         issues.append("Invoice quantity exceeds ordered quantity.")
-    elif qty > received_qty and policy["strict_grn_quantity_check"]:
-        match_details.append(f"Invoiced quantity {qty:g} exceeds received quantity {received_qty:g} by {qty - received_qty:g}.")
+    elif quantity_exceeds(prior_billed_qty, qty, received_qty) and policy["strict_grn_quantity_check"]:
+        match_details.append(
+            f"Prior billed quantity {prior_billed_qty:g} + current {qty:g} = {cumulative_qty:g}, "
+            f"exceeding received quantity {received_qty:g} by {cumulative_qty - received_qty:g}."
+        )
         match_hard_reject = True
         issues.append("Invoice bills goods not yet received.")
-    elif qty > received_qty:
-        match_details.append(f"Strict GRN quantity check is disabled; invoice qty {qty:g} exceeds received qty {received_qty:g}.")
+    elif quantity_exceeds(prior_billed_qty, qty, received_qty):
+        match_details.append(
+            f"Strict GRN quantity check is disabled; cumulative invoice qty {cumulative_qty:g} "
+            f"exceeds received qty {received_qty:g}."
+        )
         match_review_required = True
         issues.append("Invoice quantity exceeds goods received; GRN quantity policy is not strict.")
     else:
@@ -593,6 +651,9 @@ def validate_invoice(
     expected_invoice_amount = qty * po_unit_price + expected_tax
     details = {
         "prior_billed": round(prior_billed, 2),
+        "prior_billed_quantity": prior_billed_qty,
+        "cumulative_quantity": cumulative_qty,
+        "candidate_purchase_orders": details_candidates,
         "current_invoice": round(_money(total), 2),
         "po_amount": round(po_amount, 2),
         "remaining_before": round(remaining_before, 2),
@@ -1044,8 +1105,8 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-openai_key = read_secret("OPENAI_API_KEY") or st.sidebar.text_input("OpenAI API Key", type="password", key="openai_api_key").strip()
-gemini_key = read_secret("GEMINI_API_KEY") or st.sidebar.text_input("Gemini API Key", type="password", key="gemini_api_key").strip()
+openai_key = read_secret("OPENAI_API_KEY")
+gemini_key = read_secret("GEMINI_API_KEY")
 provider, api_key = ("openai", openai_key) if openai_key else (("gemini", gemini_key) if gemini_key else (None, ""))
 if provider:
     st.sidebar.caption(f"Invoice extraction: {provider.title()} · deterministic AP checks")
@@ -1172,9 +1233,16 @@ with tab1:
         extracted = {}
         started = time.perf_counter()
         try:
-            document_text = extract_pdf_text(uploaded) if uploaded else raw_text.strip()
-            if not document_text:
-                extraction_error = "No readable invoice text was provided or extracted."
+            pdf_bytes = uploaded.getvalue() if uploaded else None
+            document_text = extract_pdf_text(io.BytesIO(pdf_bytes)) if uploaded else raw_text.strip()
+            if uploaded and gemini_key:
+                extracted = llm_extract_invoice(document_text, "gemini", gemini_key, pdf_bytes=pdf_bytes)
+            elif not document_text:
+                extraction_error = (
+                    "Scanned PDF has no readable text and GEMINI_API_KEY is not configured; "
+                    "the invoice was routed to review."
+                    if uploaded else "No readable invoice text was provided or extracted."
+                )
             elif provider:
                 extracted = llm_extract_invoice(document_text, provider, api_key)
             else:
@@ -1221,9 +1289,20 @@ with tab2:
         memory_header.dataframe(pd.DataFrame(memory_rows), width="stretch", hide_index=True)
     else:
         memory_header.info("No vendor exceptions have been taught to the agent yet.")
-    if reset_memory_column.button("Reset learned memory", disabled=not learned_rules):
-        save_learned_rules({})
-        st.rerun()
+    if reset_memory_column.button("Reset demo data"):
+        st.session_state["confirm_demo_reset"] = True
+    if st.session_state.get("confirm_demo_reset"):
+        st.warning("This will clear all invoice run history and learned vendor rules.")
+        confirm_col, cancel_col = st.columns(2)
+        if confirm_col.button("Confirm reset demo data", type="primary"):
+            save_history([])
+            save_learned_rules({})
+            st.session_state["latest_run_id"] = None
+            st.session_state["confirm_demo_reset"] = False
+            st.rerun()
+        if cancel_col.button("Cancel reset"):
+            st.session_state["confirm_demo_reset"] = False
+            st.rerun()
 
     audit_export = [
         {

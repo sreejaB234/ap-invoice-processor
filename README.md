@@ -11,7 +11,19 @@ streamlit run app.py
 
 The console includes six one-click invoice scenarios, PDF upload, raw-text paste, an exception review queue, ERP journal previews, simulated ERP sync, vendor discrepancy drafts, and live PO balances.
 
-For AI-assisted extraction, provide `OPENAI_API_KEY` or `GEMINI_API_KEY` in Streamlit Secrets or the app sidebar. If both are set, OpenAI is selected. Without a key, local text parsing and all sample scenarios continue to work; text-based PDFs are supported through `pypdf`.
+For AI-assisted extraction, configure `GEMINI_API_KEY` or `OPENAI_API_KEY` in Streamlit Secrets. PDF uploads use Gemini inline PDF data when `GEMINI_API_KEY` is configured; `GEMINI_MODEL` optionally selects the Gemini model and defaults to `gemini-3.8-flash`. Without keys, pasted text, text-based PDFs, and built-in scenarios use the local parser. A scanned PDF without Gemini credentials is sent to review with an extraction message.
+
+Generate the sample PDFs with `python scripts/generate_samples.py`. The `samples/` files cover a clean match, both invoices in a split delivery that exceeds the received quantity, a unit-price increase, a renumbered duplicate, and an image-only scan with no PO number.
+
+## Process map and rule assumptions
+
+**PDF/text input → field extraction → deterministic validation → recorded decision.** Gemini (when configured) and the local parser only extract invoice fields; Python rules make every approval, review, or block decision. A run is written to `runs_history.json`, and learned vendor exceptions are kept separately in `learned_rules.json`.
+
+- **Cumulative quantities:** quantities on prior `AUTO-APPROVED` and `NEEDS REVIEW` runs for the same PO count as billed. The current invoice plus those quantities must not exceed the ordered quantity or (under the strict GRN policy) quantity received. Rejected runs do not consume either limit.
+- **Line items:** at least one usable line item is required; the sum of quantity × unit price must match subtotal within $0.01.
+- **Duplicates:** invoice numbers are compared case-insensitively after removing punctuation and whitespace, scoped by normalized vendor tax ID. A matching booked run is blocked. Same tax ID, PO, invoice date, and amount within $0.01 under another number is only a possible duplicate and goes to review. Only approved and review runs are compared; missing invoice numbers are ignored.
+- **Missing PO:** suggestions require the same normalized vendor tax ID and an invoice amount no greater than the PO total, then rank by closeness to that total. A suggestion is never assigned automatically; a missing PO always goes to review.
+- **Other existing controls:** vendor approval/tax ID, PO ceiling, price tolerance, tax, and payment terms remain Python-side checks. Learned exceptions can adjust only the existing eligible price and term checks; they do not override the quantity, duplicate, or line-item rules.
 
 ## Deploy on Streamlit Community Cloud
 

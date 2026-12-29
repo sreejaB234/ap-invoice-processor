@@ -2,3 +2,5 @@ streamlit
 openai
 pypdf
 pandas
+reportlab
+Pillow
