@@ -1,0 +1,6 @@
+po_number,vendor_name,item_description,ordered_qty,unit_price,total_po_amount,approved_vendor
+PO-2026-101,Apex Cloud Logistics,Enterprise Freight Routing License,10,450.00,4500.00,True
+PO-2026-102,Vanguard Packaging Co,Corrugated Thermal Containers,500,12.00,6000.00,True
+PO-2026-103,Meridian Security Systems,Biometric Dock Scanners,4,1250.00,5000.00,True
+PO-2026-104,Northstar Office Supply,Thermal Label Rolls,200,8.50,1700.00,True
+PO-2026-105,Unverified Global Traders,Bulk Pallets,100,15.00,1500.00,False
