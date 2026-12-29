@@ -21,9 +21,15 @@ from streamlit.errors import StreamlitSecretNotFoundError
 st.set_page_config(page_title="Enterprise AP Agent Console", layout="wide")
 
 HISTORY_FILE = Path("runs_history.json")
+LEARNED_RULES_FILE = Path("learned_rules.json")
 PO_FILE = Path("purchase_orders.csv")
 BOOKED_STATUSES = {"AUTO-APPROVED", "NEEDS REVIEW"}
 MONEY_TOLERANCE = 0.01
+DEFAULT_GOVERNANCE_POLICY = {
+    "auto_approve_price_tolerance_pct": 2.0,
+    "hard_rejection_ceiling_pct": 10.0,
+    "strict_grn_quantity_check": True,
+}
 
 SAMPLE_INVOICES = [
     {
@@ -153,6 +159,64 @@ def save_history(records):
     os.replace(temporary, HISTORY_FILE)
 
 
+def load_learned_rules():
+    if not LEARNED_RULES_FILE.exists():
+        return {}
+    with LEARNED_RULES_FILE.open("r", encoding="utf-8") as file:
+        rules = json.load(file)
+    if not isinstance(rules, dict):
+        raise ValueError("learned_rules.json must contain a JSON object keyed by vendor.")
+    return rules
+
+
+def save_learned_rules(rules):
+    temporary = LEARNED_RULES_FILE.with_suffix(".json.tmp")
+    with temporary.open("w", encoding="utf-8") as file:
+        json.dump(rules, file, indent=2)
+    os.replace(temporary, LEARNED_RULES_FILE)
+
+
+def vendor_rule_key(vendor_name, vendor_tax_id):
+    return "|".join(
+        (
+            str(vendor_name or "").strip().casefold(),
+            re.sub(r"[^a-z0-9]", "", str(vendor_tax_id or "").casefold()),
+        )
+    )
+
+
+def learn_from_review(record, note, rules):
+    extracted = record.get("extracted") or {}
+    details = record.get("details") or {}
+    key = vendor_rule_key(record.get("vendor_name"), record.get("vendor_tax_id"))
+    if key.startswith("|") or key.endswith("|"):
+        raise ValueError("Cannot learn a vendor exception without a vendor name and tax ID.")
+    existing = rules.get(key, {})
+    exceptions = details.get("learnable_exceptions", {})
+    price_tolerance = exceptions.get("price_tolerance_pct")
+    approved_term = exceptions.get("payment_terms")
+    if price_tolerance is None and not approved_term:
+        raise ValueError("This invoice has no eligible price-tolerance or shortened-term exception to learn.")
+    rule = {
+        "vendor_name": record.get("vendor_name"),
+        "vendor_tax_id": record.get("vendor_tax_id"),
+        "max_price_drift_pct": max(
+            _money(existing.get("max_price_drift_pct")),
+            abs(_money(price_tolerance)),
+        ),
+        "approved_payment_terms": list(existing.get("approved_payment_terms", [])),
+        "learned_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "learned_from_invoice": record.get("invoice_number"),
+        "review_note": note,
+    }
+    terms = str(approved_term or "").strip()
+    if terms:
+        terms_key = terms.casefold()
+        if terms_key not in {value.casefold() for value in rule["approved_payment_terms"]}:
+            rule["approved_payment_terms"].append(terms)
+    rules[key] = rule
+
+
 def extract_pdf_text(uploaded_file):
     reader = PdfReader(uploaded_file)
     return "\n".join(page.extract_text() or "" for page in reader.pages).strip()
@@ -257,7 +321,15 @@ def _money(value):
         return 0.0
 
 
-def validate_invoice(extracted, po_df, history):
+def validate_invoice(
+    extracted,
+    po_df,
+    history,
+    governance_policy=None,
+    learned_rules=None,
+):
+    policy = {**DEFAULT_GOVERNANCE_POLICY, **(governance_policy or {})}
+    vendor_memory = learned_rules or {}
     checks = []
     issues = []
     stage_timings = {}
@@ -335,6 +407,13 @@ def validate_invoice(extracted, po_df, history):
     invoice_tax_id = str(extracted.get("vendor_tax_id") or "").strip().casefold()
     master_tax_id = str(po_row["vendor_tax_id"]).strip().casefold() if po_row is not None else ""
     tax_id_ok = bool(invoice_tax_id and master_tax_id and invoice_tax_id == master_tax_id)
+    memory_key = vendor_rule_key(vendor, extracted.get("vendor_tax_id"))
+    learned_rule = vendor_memory.get(memory_key, {}) if vendor_ok and tax_id_ok and approved else {}
+    learned_price_tolerance = _money(learned_rule.get("max_price_drift_pct"))
+    learned_terms = {
+        str(value).strip().casefold()
+        for value in learned_rule.get("approved_payment_terms", [])
+    }
     if po_row is None:
         checks.append(("3. Vendor Compliance & Tax ID", "WARN", "Vendor compliance could not be verified without a matched PO."))
         review_required = True
@@ -374,28 +453,48 @@ def validate_invoice(extracted, po_df, history):
         2,
     )
     variances["received_quantity"] = round(max(0.0, qty - received_qty) * po_unit_price, 2)
+    match_details = []
+    match_hard_reject = False
+    match_review_required = False
     if po_row is None or not qty:
-        checks.append(("4. 3-Way Match & Price Drift", "WARN", "Line quantity, receipt, or PO could not be verified."))
-        review_required = True
+        match_details.append("Line quantity, receipt, or PO could not be verified.")
+        match_review_required = True
         issues.append("3-way quantity match requires human review.")
     elif qty > po_qty:
-        checks.append(("4. 3-Way Match & Price Drift", "FAIL", f"Invoiced quantity {qty:g} exceeds ordered quantity {po_qty:g}."))
-        hard_reject = True
+        match_details.append(f"Invoiced quantity {qty:g} exceeds ordered quantity {po_qty:g}.")
+        match_hard_reject = True
         issues.append("Invoice quantity exceeds ordered quantity.")
-    elif qty > received_qty:
-        checks.append(("4. 3-Way Match & Price Drift", "FAIL", f"Invoiced quantity {qty:g} exceeds received quantity {received_qty:g} by {qty - received_qty:g}."))
-        hard_reject = True
+    elif qty > received_qty and policy["strict_grn_quantity_check"]:
+        match_details.append(f"Invoiced quantity {qty:g} exceeds received quantity {received_qty:g} by {qty - received_qty:g}.")
+        match_hard_reject = True
         issues.append("Invoice bills goods not yet received.")
-    elif abs(price_drift_pct) > 10:
-        checks.append(("4. 3-Way Match & Price Drift", "FAIL", f"Unit price drift {price_drift_pct:+.2f}% exceeds the 10% hard limit (variance ${variances['unit_price']:,.2f})."))
-        hard_reject = True
-        issues.append("Unit-price drift exceeds the 10% rejection limit.")
-    elif abs(price_drift_pct) > 2:
-        checks.append(("4. 3-Way Match & Price Drift", "WARN", f"Unit price drift {price_drift_pct:+.2f}% requires review (variance ${variances['unit_price']:,.2f})."))
-        review_required = True
-        issues.append(f"Unit-price drift of {price_drift_pct:+.2f}% requires review.")
+    elif qty > received_qty:
+        match_details.append(f"Strict GRN quantity check is disabled; invoice qty {qty:g} exceeds received qty {received_qty:g}.")
+        match_review_required = True
+        issues.append("Invoice quantity exceeds goods received; GRN quantity policy is not strict.")
     else:
-        checks.append(("4. 3-Way Match & Price Drift", "PASS", f"Invoice qty {qty:g} matches received qty {received_qty:g}; unit-price drift {price_drift_pct:+.2f}% within 2%."))
+        match_details.append(f"Invoice qty {qty:g} matches received qty {received_qty:g}.")
+    if po_row is not None and qty:
+        if abs(price_drift_pct) > policy["hard_rejection_ceiling_pct"]:
+            match_details.append(f"Unit-price drift {price_drift_pct:+.2f}% exceeds the {policy['hard_rejection_ceiling_pct']:.2f}% hard limit (variance ${variances['unit_price']:,.2f}).")
+            match_hard_reject = True
+            issues.append(f"Unit-price drift exceeds the {policy['hard_rejection_ceiling_pct']:.2f}% rejection limit.")
+        elif abs(price_drift_pct) > policy["auto_approve_price_tolerance_pct"]:
+            if abs(price_drift_pct) <= learned_price_tolerance:
+                match_details.append(f"Learned vendor tolerance accepts {price_drift_pct:+.2f}% unit-price drift (learned cap {learned_price_tolerance:.2f}%; hard limit {policy['hard_rejection_ceiling_pct']:.2f}%).")
+            else:
+                match_details.append(f"Unit-price drift {price_drift_pct:+.2f}% requires review (variance ${variances['unit_price']:,.2f}; auto-approve {policy['auto_approve_price_tolerance_pct']:.2f}%).")
+                match_review_required = True
+                issues.append(f"Unit-price drift of {price_drift_pct:+.2f}% requires review.")
+        else:
+            match_details.append(f"Unit-price drift {price_drift_pct:+.2f}% is within the {policy['auto_approve_price_tolerance_pct']:.2f}% auto-approve limit.")
+    hard_reject = hard_reject or match_hard_reject
+    review_required = review_required or match_review_required
+    checks.append((
+        "4. 3-Way Match & Price Drift",
+        "FAIL" if match_hard_reject else "WARN" if match_review_required else "PASS",
+        " ".join(match_details),
+    ))
     stage_timings["three_way"] = round((time.perf_counter() - stage_started) * 1000, 2)
     stage_started = time.perf_counter()
 
@@ -411,6 +510,7 @@ def validate_invoice(extracted, po_df, history):
     net_days = re.search(r"net\s*(\d+)", terms, re.IGNORECASE)
     po_net_days = re.search(r"net\s*(\d+)", po_terms, re.IGNORECASE)
     shortened = bool(net_days and po_net_days and int(net_days.group(1)) < int(po_net_days.group(1)))
+    learned_terms_accepted = terms.casefold() in learned_terms
     if po_row is None:
         tax_audit = terms_audit = "Audit unavailable without a matched PO."
         tax_warn = terms_warn = True
@@ -435,6 +535,9 @@ def validate_invoice(extracted, po_df, history):
         terms_warn = True
         review_required = True
         issues.append("Invoice payment terms are missing.")
+    elif shortened and learned_terms_accepted:
+        terms_audit = f"Learned vendor rule accepts payment terms {terms}; original PO terms are {po_terms}."
+        terms_warn = False
     elif shortened:
         terms_audit = f"Payment terms shortened from {po_terms} to {terms}."
         terms_warn = True
@@ -454,11 +557,18 @@ def validate_invoice(extracted, po_df, history):
     # 6. ERP coding and deterministic confidence/risk score.
     gl_code = str(po_row["gl_code"]) if po_row is not None else ""
     cost_center = str(po_row["cost_center"]) if po_row is not None else ""
+    learned_rule_applied = bool(
+        learned_rule
+        and (
+            (abs(price_drift_pct) > policy["auto_approve_price_tolerance_pct"] and abs(price_drift_pct) <= learned_price_tolerance)
+            or (shortened and learned_terms_accepted)
+        )
+    )
     risk_score = min(
         100,
         (45 if hard_reject else 0)
         + (20 if review_required else 0)
-        + (min(20, abs(price_drift_pct) * 2) if po_row is not None else 0)
+        + (min(20, abs(price_drift_pct) * 2) if po_row is not None and abs(price_drift_pct) > policy["auto_approve_price_tolerance_pct"] and not (abs(price_drift_pct) <= learned_price_tolerance) else 0)
         + (min(15, abs(variances["tax"]) / 10) if po_row is not None else 0)
         + (min(15, variances["po_overrun"] / 100) if po_row is not None else 0)
         + (10 if not tax_id_ok else 0),
@@ -498,6 +608,17 @@ def validate_invoice(extracted, po_df, history):
         "gl_code": gl_code,
         "cost_center": cost_center,
         "issues": issues,
+        "learned_rule_applied": learned_rule_applied,
+        "learned_rule_vendor": learned_rule.get("vendor_name") if learned_rule_applied else "",
+        "governance_policy": policy,
+        "learnable_exceptions": {
+            "price_tolerance_pct": round(abs(price_drift_pct), 2)
+            if po_row is not None
+            and abs(price_drift_pct) > policy["auto_approve_price_tolerance_pct"]
+            and abs(price_drift_pct) <= policy["hard_rejection_ceiling_pct"]
+            else None,
+            "payment_terms": terms if shortened else None,
+        },
         "validation_stage_timings_ms": [
             stage_timings.get(stage, 0.0)
             for stage in ("capture", "vendor", "duplicate", "three_way", "tax_terms", "erp_coding", "decision")
@@ -555,14 +676,25 @@ def invoice_as_text(invoice):
     return "\n".join(lines)
 
 
-def run_invoice(extracted, filename, source, history, extraction_error=None, parse_ms=0.0):
+def run_invoice(
+    extracted,
+    filename,
+    source,
+    history,
+    extraction_error=None,
+    parse_ms=0.0,
+    governance_policy=None,
+    learned_rules=None,
+):
     if extraction_error:
         status = "NEEDS REVIEW"
         checks = [("1. Document Extraction", "FAIL", extraction_error)]
         summary = "Extraction failed; invoice recorded for AP follow-up."
         details = {"confidence_score": 0, "risk_score": 100, "variances": {}, "issues": [extraction_error], "validation_stage_timings_ms": [0] * 7}
     else:
-        status, checks, summary, details = validate_invoice(extracted, po_df, history)
+        status, checks, summary, details = validate_invoice(
+            extracted, po_df, history, governance_policy, learned_rules
+        )
     now = datetime.now().astimezone().isoformat(timespec="seconds")
     record = {
         "run_id": str(uuid.uuid4()),
@@ -642,7 +774,71 @@ def render_pipeline(record):
             f'<div class="pipeline-step {state_class}"><span class="step-number">{number}</span>'
             f'<span>{label}</span><b>{timing:.1f} ms</b></div>',
         )
-    st.markdown(f'<div class="pipeline-grid">{"".join(steps)}</div>', unsafe_allow_html=True)
+    learned_badge = (
+        '<span class="learned-badge">Learned Rule Applied</span>'
+        if record.get("details", {}).get("learned_rule_applied")
+        else ""
+    )
+    st.markdown(f'{learned_badge}<div class="pipeline-grid">{"".join(steps)}</div>', unsafe_allow_html=True)
+
+
+def render_three_way_match(record):
+    extracted = record.get("extracted") or {}
+    po_number = str(record.get("po_number") or "")
+    matches = po_df[po_df["po_number"].astype(str) == po_number]
+    if matches.empty:
+        st.info("No matching PO master data is available for a 3-way comparison.")
+        return
+
+    po = matches.iloc[0]
+    line_items = [item for item in (extracted.get("line_items") or []) if isinstance(item, dict)]
+    invoice_qty = sum(_money(item.get("qty")) for item in line_items)
+    invoice_unit_price = (
+        sum(_money(item.get("qty")) * _money(item.get("unit_price")) for item in line_items) / invoice_qty
+        if invoice_qty else 0.0
+    )
+    po_unit_price = _money(po["unit_price"])
+    expected_tax = _money(extracted.get("subtotal")) * _money(po["tax_rate_pct"]) / 100
+    invoice_tax = _money(extracted.get("tax"))
+    po_total = _money(po["total_po_amount"])
+    invoice_total = _money(extracted.get("total_amount"))
+    rows = [
+        ("Quantity", _money(po["ordered_qty"]), _money(po["received_qty"]), invoice_qty, invoice_qty - _money(po["ordered_qty"]), _money(po["ordered_qty"])),
+        ("Unit Price", po_unit_price, None, invoice_unit_price, invoice_unit_price - po_unit_price, po_unit_price),
+        ("Tax", expected_tax, None, invoice_tax, invoice_tax - expected_tax, expected_tax),
+        ("Total Amount", po_total, None, invoice_total, invoice_total - po_total, po_total),
+    ]
+    table = pd.DataFrame(
+        [
+            {
+                "Measure": label,
+                "Purchase Order (ERP)": erp,
+                "Goods Receipt (GRN)": grn,
+                "Vendor Invoice": invoice,
+                "Delta": delta,
+                "Delta %": (delta / baseline * 100) if baseline else None,
+            }
+            for label, erp, grn, invoice, delta, baseline in rows
+        ]
+    )
+
+    def highlight_delta(row):
+        if row["Delta %"] is None:
+            return [""] * len(row)
+        color = "#FEE2E2" if abs(row["Delta %"]) > 10 else "#FEF3C7" if abs(row["Delta %"]) > 2 else "#DCFCE7"
+        return ["", "", "", "", f"background-color: {color}", f"background-color: {color}"]
+
+    formatted = table.style.format(
+        {
+            "Purchase Order (ERP)": lambda value: f"${value:,.2f}",
+            "Goods Receipt (GRN)": lambda value: "—" if pd.isna(value) else f"{value:,.2f}",
+            "Vendor Invoice": lambda value: f"${value:,.2f}",
+            "Delta": lambda value: f"${value:+,.2f}",
+            "Delta %": lambda value: "—" if pd.isna(value) else f"{value:+.2f}%",
+        }
+    ).apply(highlight_delta, axis=1)
+    st.markdown("#### 3-way match · PO vs GRN vs invoice")
+    st.dataframe(formatted, width="stretch", hide_index=True)
 
 
 def build_vendor_notice(record):
@@ -751,6 +947,7 @@ def render_workbench(record):
             f"tax ${_money(variances.get('tax')):,.2f} · "
             f"PO overrun ${_money(variances.get('po_overrun')):,.2f}"
         )
+        render_three_way_match(record)
         with st.expander("7-stage audit & exact variance breakdown", expanded=False):
             render_audit_trail(record.get("checks", []))
         if record.get("status") == "AUTO-APPROVED":
@@ -790,7 +987,7 @@ st.markdown(
     label, [data-testid="stTabs"] button, [data-testid="stFileUploader"] {
       color: #0F172A !important;
     }
-    .block-container { max-width: 1500px; padding-top: 1.25rem; }
+    .block-container { max-width: 1500px; padding-top: 2.85rem !important; }
     h1 { font-size: clamp(1.55rem, 3vw, 2rem) !important; letter-spacing: -.035em; }
     h2 { font-size: clamp(1.25rem, 2vw, 1.55rem) !important; }
     h3 { font-size: 1.05rem !important; }
@@ -830,6 +1027,8 @@ st.markdown(
     .metric-card {padding:.95rem 1rem;height:100%}
     .metric-label {font-size:.75rem;color:#64748B}
     .metric-value {font-size:1.25rem;font-weight:750;color:#0F172A;margin-top:.25rem}
+    .learned-badge {display:inline-block;padding:.3rem .65rem;margin:.25rem 0;border-radius:999px;
+      color:#1D4ED8;background:#DBEAFE;font-size:.75rem;font-weight:750}
     div[data-testid="stRadio"] div[role="radiogroup"] {gap:.4rem}
     div[data-testid="stRadio"] div[role="radiogroup"] label {
       border:1px solid #E2E8F0;border-radius:999px;background:#fff;padding:.25rem .7rem;
@@ -852,9 +1051,31 @@ if provider:
     st.sidebar.caption(f"Invoice extraction: {provider.title()} · deterministic AP checks")
 else:
     st.sidebar.caption("No API key · local parser and all sample scenarios remain available.")
+st.sidebar.markdown("### Governance Policy")
+governance_policy = {
+    "auto_approve_price_tolerance_pct": st.sidebar.slider(
+        "Auto-Approve Price Tolerance (%)",
+        min_value=0.0,
+        max_value=10.0,
+        value=2.0,
+        step=0.5,
+    ),
+    "hard_rejection_ceiling_pct": st.sidebar.slider(
+        "Hard Rejection Ceiling (%)",
+        min_value=2.0,
+        max_value=25.0,
+        value=10.0,
+        step=0.5,
+    ),
+    "strict_grn_quantity_check": st.sidebar.checkbox(
+        "Strict GRN Quantity Check",
+        value=True,
+    ),
+}
 
 po_df = pd.read_csv(PO_FILE, dtype={"vendor_tax_id": str, "po_number": str})
 history = load_history()
+learned_rules = load_learned_rules()
 touchless_count = sum(record.get("status") == "AUTO-APPROVED" for record in history)
 touchless_rate = touchless_count / len(history) * 100 if history else 0.0
 leakage_blocked = sum(
@@ -897,6 +1118,21 @@ tab1, tab2, tab3 = st.tabs([
 with tab1:
     st.markdown("### Unified invoice inbox")
     st.caption("Upload a PDF, paste raw invoice text, or run one of six production-style scenarios. Every run is persisted.")
+    scenario_heading, batch_column = st.columns([3, 1])
+    scenario_heading.markdown("#### One-click sample scenarios")
+    if batch_column.button("Run Full Batch Queue (All 6 Invoices)", type="primary", width="stretch"):
+        for sample in SAMPLE_INVOICES:
+            started = time.perf_counter()
+            run_invoice(
+                sample["payload"],
+                sample["filename"],
+                "Built-in batch scenario",
+                history,
+                parse_ms=round((time.perf_counter() - started) * 1000, 2),
+                governance_policy=governance_policy,
+                learned_rules=learned_rules,
+            )
+        st.rerun()
     for row_start in range(0, len(SAMPLE_INVOICES), 3):
         columns = st.columns(3)
         for col, sample_index in zip(columns, range(row_start, min(row_start + 3, len(SAMPLE_INVOICES)))):
@@ -904,7 +1140,15 @@ with tab1:
             with col:
                 if st.button(sample["title"], key=f"sample_{sample_index}", width="stretch"):
                     start = time.perf_counter()
-                    record = run_invoice(sample["payload"], sample["filename"], "Built-in scenario", history, parse_ms=round((time.perf_counter() - start) * 1000, 2))
+                    run_invoice(
+                        sample["payload"],
+                        sample["filename"],
+                        "Built-in scenario",
+                        history,
+                        parse_ms=round((time.perf_counter() - start) * 1000, 2),
+                        governance_policy=governance_policy,
+                        learned_rules=learned_rules,
+                    )
                     st.rerun()
 
     with st.expander("Download sample invoices"):
@@ -938,7 +1182,16 @@ with tab1:
         except (APIError, PdfReadError, URLError, ValueError, RuntimeError, OSError, json.JSONDecodeError) as exc:
             extraction_error = f"Document extraction failed: {exc}"
         parse_ms = (time.perf_counter() - started) * 1000
-        run_invoice(extracted, filename, source, history, extraction_error, parse_ms)
+        run_invoice(
+            extracted,
+            filename,
+            source,
+            history,
+            extraction_error,
+            parse_ms,
+            governance_policy,
+            learned_rules,
+        )
         if extraction_error:
             st.error(extraction_error)
         st.rerun()
@@ -950,6 +1203,52 @@ with tab1:
 
 with tab2:
     st.markdown("### Audit ledger & exception resolution queue")
+    memory_header, reset_memory_column = st.columns([3, 1])
+    memory_header.markdown("#### Learned Agent Memory")
+    memory_records = list(learned_rules.values())
+    if memory_records:
+        memory_rows = [
+            {
+                "Vendor": rule.get("vendor_name", "Unknown"),
+                "Vendor Tax ID": rule.get("vendor_tax_id", ""),
+                "Learned Price Tolerance": f"{_money(rule.get('max_price_drift_pct')):.2f}%",
+                "Approved Terms": ", ".join(rule.get("approved_payment_terms", [])) or "—",
+                "Learned From": rule.get("learned_from_invoice", ""),
+                "Last Updated": rule.get("learned_at", ""),
+            }
+            for rule in memory_records
+        ]
+        memory_header.dataframe(pd.DataFrame(memory_rows), width="stretch", hide_index=True)
+    else:
+        memory_header.info("No vendor exceptions have been taught to the agent yet.")
+    if reset_memory_column.button("Reset learned memory", disabled=not learned_rules):
+        save_learned_rules({})
+        st.rerun()
+
+    audit_export = [
+        {
+            "timestamp": record.get("timestamp"),
+            "invoice_number": record.get("invoice_number"),
+            "vendor_name": record.get("vendor_name"),
+            "vendor_tax_id": record.get("vendor_tax_id"),
+            "po_number": record.get("po_number"),
+            "total_amount": record.get("total_amount"),
+            "status": record.get("status"),
+            "reasoning": record.get("reasoning"),
+            "learned_rule_applied": record.get("details", {}).get("learned_rule_applied", False),
+            "governance_policy": json.dumps(record.get("details", {}).get("governance_policy", {}), ensure_ascii=False),
+            "checks": json.dumps(record.get("checks", []), ensure_ascii=False),
+            "audit_trail": json.dumps(record.get("audit_trail", []), ensure_ascii=False),
+        }
+        for record in history
+    ]
+    audit_csv = pd.DataFrame(audit_export).to_csv(index=False).encode("utf-8")
+    st.download_button(
+        "Download Audit Report (CSV)",
+        data=audit_csv,
+        file_name="ap_audit_report.csv",
+        mime="text/csv",
+    )
     st.markdown("#### Status breakdown")
     status_counts = pd.Series({status: sum(record.get("status") == status for record in history) for status in ["AUTO-APPROVED", "NEEDS REVIEW", "REJECTED"]}, name="Invoices")
     st.bar_chart(status_counts)
@@ -989,16 +1288,35 @@ with tab2:
             selected_id = st.selectbox("Select invoice for review", options=[record["run_id"] for record in review_records], format_func=lambda record_id: next(f"{record.get('invoice_number')} · {record.get('vendor_name')} · ${_money(record.get('total_amount')):,.2f}" for record in review_records if record["run_id"] == record_id))
             audit_note = st.text_area("Reviewer audit note", key="review_audit_note")
             approve_col, reject_col = st.columns(2)
+            teach_memory = approve_col.checkbox(
+                "Teach agent: remember this tolerance/term exception for future invoices from this vendor",
+                key=f"teach_vendor_{selected_id}",
+            )
             if approve_col.button("Approve with Override", type="primary"):
                 if not audit_note.strip():
                     st.error("Enter an audit note before approving an override.")
                 else:
                     selected = next(record for record in history if record["run_id"] == selected_id)
-                    selected["status"] = "AUTO-APPROVED"
-                    selected.setdefault("audit_trail", []).append({"timestamp": datetime.now().astimezone().isoformat(timespec="seconds"), "action": "Approve with Override", "note": audit_note.strip()})
-                    selected["reasoning"] = "Human reviewer approved override. " + selected.get("reasoning", "")
-                    save_history(history)
-                    st.rerun()
+                    learned = False
+                    if teach_memory:
+                        try:
+                            learn_from_review(selected, audit_note.strip(), learned_rules)
+                            save_learned_rules(learned_rules)
+                        except ValueError as exc:
+                            st.error(str(exc))
+                        else:
+                            learned = True
+                            selected.setdefault("audit_trail", []).append({
+                                "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
+                                "action": "Learned vendor exception",
+                                "note": audit_note.strip(),
+                            })
+                    if not teach_memory or learned:
+                        selected["status"] = "AUTO-APPROVED"
+                        selected.setdefault("audit_trail", []).append({"timestamp": datetime.now().astimezone().isoformat(timespec="seconds"), "action": "Approve with Override", "note": audit_note.strip()})
+                        selected["reasoning"] = "Human reviewer approved override. " + selected.get("reasoning", "")
+                        save_history(history)
+                        st.rerun()
             if reject_col.button("Reject & Notify Vendor"):
                 if not audit_note.strip():
                     st.error("Enter an audit note before confirming rejection.")
