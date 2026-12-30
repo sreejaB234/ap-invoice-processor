@@ -737,7 +737,7 @@ def validate_invoice(
     checks.append((
         "5. Tax Rate & Payment Terms",
         "WARN" if tax_warn or terms_warn else "PASS",
-        f"{tax_audit} {terms_audit}",
+        " ".join(dict.fromkeys((tax_audit, terms_audit))),
     ))
     report_checks("tax_terms", {"5. Tax Rate & Payment Terms"})
     stage_timings["tax_terms"] = round((time.perf_counter() - stage_started) * 1000, 2)
@@ -963,7 +963,7 @@ def render_pipeline(record=None, container=None, progress=None):
                     else "WARN" if any(item[1] == "WARN" for item in matching)
                     else "PASS"
                 )
-                evidence = " ".join(item[2] for item in matching)
+                evidence = " ".join(dict.fromkeys(item[2] for item in matching))
             elif stage_key == "extraction":
                 state, evidence = "PASS", "Invoice fields were extracted and recorded."
             elif (
@@ -1162,24 +1162,7 @@ def render_workbench(record):
     if record is None:
         st.info("Upload an invoice or choose a scenario to start processing.")
         return
-    statuses = {
-        "AUTO-APPROVED": ("Approved", "approved", "Ready for scheduled payment", "AP automation"),
-        "NEEDS REVIEW": ("Needs review", "review", "Verify the flagged invoice details before payment", "AP specialist"),
-        "REJECTED": ("Blocked", "rejected", "Do not pay; resolve the procurement or vendor issue", "AP and procurement"),
-    }
-    verdict, verdict_class, next_action, owner = statuses.get(
-        record.get("status"), ("Needs review", "review", "Verify the invoice details", "AP specialist")
-    )
-    issues = (record.get("details") or {}).get("issues") or []
-    reason = issues[0] if issues else record.get("reasoning", "Decision recorded.")
-    st.markdown(
-        '<section class="verdict-card">'
-        f'<div><span class="status-badge {verdict_class}">{html.escape(verdict)}</span>'
-        f'<h2>{html.escape(str(reason))}</h2></div>'
-        f'<div class="verdict-next"><span>Next action</span><strong>{html.escape(next_action)}</strong>'
-        f'<span>Owner · {html.escape(owner)}</span></div></section>',
-        unsafe_allow_html=True,
-    )
+    render_verdict(record)
     st.markdown("#### Live processing timeline")
     render_pipeline(record)
     document_col, comparison_col = st.columns([0.85, 1.15], gap="large")
@@ -1218,6 +1201,50 @@ def render_workbench(record):
             )
     with email_tab:
         render_vendor_notice(record)
+
+
+def render_verdict(record, container=None):
+    statuses = {
+        "AUTO-APPROVED": ("Approved", "approved", "Ready for scheduled payment", "AP automation"),
+        "NEEDS REVIEW": ("Needs review", "review", "Verify the flagged invoice details before payment", "AP specialist"),
+        "REJECTED": ("Blocked", "rejected", "Do not pay; resolve the procurement or vendor issue", "AP and procurement"),
+    }
+    verdict, verdict_class, next_action, owner = statuses.get(
+        record.get("status"), ("Needs review", "review", "Verify the invoice details", "AP specialist")
+    )
+    issues = (record.get("details") or {}).get("issues") or []
+    reason = build_verdict_reason(record, issues)
+    target = container or st
+    target.markdown(
+        '<section class="verdict-card">'
+        f'<div><span class="status-badge {verdict_class}">{html.escape(verdict)}</span>'
+        f'<h2>{html.escape(str(reason))}</h2></div>'
+        f'<div class="verdict-next"><span>Next action</span><strong>{html.escape(next_action)}</strong>'
+        f'<span>Owner · {html.escape(owner)}</span></div></section>',
+        unsafe_allow_html=True,
+    )
+
+
+def build_verdict_reason(record, issues=None):
+    issues = issues if issues is not None else (record.get("details") or {}).get("issues") or []
+    extracted = record.get("extracted") or {}
+    candidates = (record.get("details") or {}).get("candidate_purchase_orders", [])
+    if not extracted.get("po_number") and candidates:
+        return f"No PO number on the invoice. Likely match: {candidates[0]['po_number']}"
+    overbilling = next(
+        (issue for issue in issues if issue.startswith("Cumulative invoice billing exceeds PO ceiling")),
+        None,
+    )
+    possible_duplicate = next(
+        (issue for issue in issues if issue.startswith("Possible duplicate:")),
+        None,
+    )
+    if record.get("status") == "REJECTED" and overbilling:
+        reason = f"Blocked: {overbilling}"
+        if possible_duplicate:
+            reason += f" {possible_duplicate}"
+        return reason
+    return issues[0] if issues else record.get("reasoning", "Decision recorded.")
 
 
 def read_secret(name):
@@ -1327,24 +1354,32 @@ with st.sidebar:
 def start_live_progress(container, source=None):
     progress = {stage_key: ("WAITING", "Waiting") for stage_key, _ in PIPELINE_STAGES}
     pipeline_record = {"source": source} if source else None
+    progress["extraction"] = ("RUNNING", "Reading invoice fields")
     render_pipeline(record=pipeline_record, container=container, progress=progress)
 
     def update(stage_key, outcome, evidence):
         progress[stage_key] = (outcome, evidence)
+        render_pipeline(record=pipeline_record, container=container, progress=progress)
+        if outcome not in {"PASS", "WARN", "FAIL", "SKIPPED"}:
+            return
+        if stage_key == "extraction" and outcome != "PASS":
+            return
+        if stage_key != "extraction" and progress["extraction"][0] != "PASS":
+            return
         position = next(index for index, stage in enumerate(PIPELINE_STAGES) if stage[0] == stage_key)
         if position + 1 < len(PIPELINE_STAGES):
             following = PIPELINE_STAGES[position + 1][0]
             if progress[following][0] == "WAITING":
+                time.sleep(0.6)
                 progress[following] = ("RUNNING", "In progress")
-        render_pipeline(record=pipeline_record, container=container, progress=progress)
-
-    progress["extraction"] = ("RUNNING", "Reading invoice fields")
-    render_pipeline(record=pipeline_record, container=container, progress=progress)
+                render_pipeline(record=pipeline_record, container=container, progress=progress)
     return update
 
 
 def process_source(filename, source, uploaded_file=None, pasted_text="", sample_payload=None):
+    st.session_state["latest_run_id"] = None
     st.session_state["open_run_id"] = None
+    verdict_container = st.empty()
     timeline = st.empty()
     update_progress = start_live_progress(timeline, source=source)
     extracted = sample_payload or {}
@@ -1379,7 +1414,7 @@ def process_source(filename, source, uploaded_file=None, pasted_text="", sample_
         except (APIError, PdfReadError, URLError, ValueError, RuntimeError, OSError, json.JSONDecodeError) as exc:
             extraction_error = f"Document extraction failed: {exc}"
             update_progress("extraction", "FAIL", extraction_error)
-    run_invoice(
+    record = run_invoice(
         extracted,
         filename,
         source,
@@ -1389,6 +1424,7 @@ def process_source(filename, source, uploaded_file=None, pasted_text="", sample_
         learned_rules=learned_rules,
         progress_callback=update_progress,
     )
+    render_verdict(record, verdict_container)
     st.rerun()
 
 if st.session_state["active_page"] == "Process":
@@ -1413,7 +1449,7 @@ if st.session_state["active_page"] == "Process":
     if selected_id:
         latest_id = selected_id
     latest = next((record for record in history if record.get("run_id") == latest_id), None)
-    if latest is None and history:
+    if latest is None and "latest_run_id" not in st.session_state and history:
         latest = history[0]
     render_workbench(latest)
 elif st.session_state["active_page"] == "Dashboard":

@@ -110,6 +110,7 @@ def test_pdf_503_retries_then_runs_invoice_path(
     app.learned_rules = {}
     app.st.session_state.clear()
     app.st.session_state["active_page"] = "Process"
+    app.st.session_state["latest_run_id"] = "previous-run"
     monkeypatch.setattr(app, "extract_pdf_text", lambda _: pdf_text)
     delays = []
     monkeypatch.setattr(app.time, "sleep", delays.append)
@@ -121,9 +122,20 @@ def test_pdf_503_retries_then_runs_invoice_path(
 
     monkeypatch.setattr(app, "_gemini_extract", fail_gemini)
     live_updates = []
+    pipeline_snapshots = []
+    original_render_pipeline = app.render_pipeline
+
+    def capture_pipeline(*args, **kwargs):
+        progress = kwargs.get("progress")
+        if progress is not None:
+            pipeline_snapshots.append(dict(progress))
+        return original_render_pipeline(*args, **kwargs)
+
+    monkeypatch.setattr(app, "render_pipeline", capture_pipeline)
     original_start_live_progress = app.start_live_progress
 
     def capture_progress(container, source=None):
+        assert app.st.session_state["latest_run_id"] is None
         update = original_start_live_progress(container, source)
 
         def capture(stage, outcome, evidence):
@@ -136,12 +148,13 @@ def test_pdf_503_retries_then_runs_invoice_path(
 
     app.process_source("test-invoice.pdf", "PDF upload", uploaded_file=UploadedPdf())
 
-    assert delays == [2, 4, 8]
+    assert delays[:3] == [2, 4, 8]
     assert model_calls == ["gemini-3.8-flash"] * 4 + ["gemini-3.5-flash-lite"]
     assert len(app.history) == 1
     record = app.history[0]
     assert json.loads(app.HISTORY_FILE.read_text())[0]["run_id"] == record["run_id"]
     assert record["status"] == "NEEDS REVIEW"
+    assert app.st.session_state["latest_run_id"] == record["run_id"]
     assert record["checks"][0][1] == ("FAIL" if expected_error else "WARN")
     if expected_error:
         assert record["checks"][0][2] == expected_error
@@ -153,6 +166,76 @@ def test_pdf_503_retries_then_runs_invoice_path(
     if expected_error:
         assert "backup parser" not in " ".join(evidence for _, _, evidence in live_updates)
     else:
+        assert delays[3:] == [0.6] * 7
         assert any("backup parser was used" in evidence for _, _, evidence in live_updates)
         assert record["extracted"]["vendor_name"] == "Apex Cloud Logistics"
         assert any("Retrying in 2 seconds" in evidence for _, _, evidence in live_updates)
+        assert all(
+            sum(outcome == "RUNNING" for outcome, _ in snapshot.values()) <= 1
+            for snapshot in pipeline_snapshots
+        )
+        running_stages = [
+            next((stage for stage, (outcome, _) in snapshot.items() if outcome == "RUNNING"), None)
+            for snapshot in pipeline_snapshots
+        ]
+        running_stages = [stage for stage in running_stages if stage]
+        running_stages = [
+            stage
+            for index, stage in enumerate(running_stages)
+            if index == 0 or stage != running_stages[index - 1]
+        ]
+        assert running_stages == [
+            "extraction",
+            "integrity",
+            "duplicate",
+            "vendor",
+            "three_way",
+            "tax_terms",
+            "erp_coding",
+            "decision",
+        ]
+
+
+def test_headline_reasons_prioritize_po_match_and_overbilling(app_module):
+    app = app_module
+    missing_po = {
+        "status": "NEEDS REVIEW",
+        "extracted": {},
+        "details": {"candidate_purchase_orders": [{"po_number": "PO-2026-104"}]},
+    }
+    assert app.build_verdict_reason(missing_po) == (
+        "No PO number on the invoice. Likely match: PO-2026-104"
+    )
+
+    overbilled = {
+        "status": "REJECTED",
+        "extracted": {"po_number": "PO-2026-102"},
+        "details": {
+            "issues": [
+                "Possible duplicate: same vendor, PO, amount, and invoice date under a different invoice number.",
+                "Cumulative invoice billing exceeds PO ceiling by $250.00.",
+            ]
+        },
+    }
+    reason = app.build_verdict_reason(overbilled)
+    assert reason.startswith("Blocked: Cumulative invoice billing exceeds PO ceiling")
+    assert reason.index("Possible duplicate") > reason.index("Blocked:")
+
+
+def test_missing_po_tax_warning_is_not_repeated(app_module):
+    app = app_module
+    extracted = {
+        "invoice_number": "MISSING-PO",
+        "vendor_name": "Northstar Office Supply",
+        "vendor_tax_id": "33-4445555",
+        "invoice_date": "2026-12-01",
+        "po_number": None,
+        "subtotal": 100,
+        "tax": 0,
+        "tax_rate_pct": None,
+        "total_amount": 100,
+        "line_items": [{"qty": 1, "unit_price": 100}],
+    }
+    _, checks, _, _ = app.validate_invoice(extracted, app.po_df, [])
+    tax_detail = next(detail for name, _, detail in checks if name == "5. Tax Rate & Payment Terms")
+    assert tax_detail.count("Audit unavailable without a matched PO.") == 1
