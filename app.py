@@ -1069,8 +1069,6 @@ def build_vendor_notice(record):
                 missing_fields = []
                 if not extracted.get("invoice_number"):
                     missing_fields.append("invoice number")
-                if not extracted.get("po_number"):
-                    missing_fields.append("purchase order number")
                 if not extracted.get("invoice_date"):
                     missing_fields.append("invoice date")
                 else:
@@ -1084,7 +1082,10 @@ def build_vendor_notice(record):
                     corrections.append("Please provide the " + ", ".join(missing_fields) + ".")
         elif name == "2. Duplicate & Split-Invoice Ledger":
             if "was not found" in detail:
-                corrections.append("Please provide the correct purchase order number.")
+                if not (record.get("extracted") or {}).get("po_number"):
+                    corrections.append("Please send us the purchase order number for this invoice.")
+                else:
+                    corrections.append("Please provide the correct purchase order number.")
         elif name == "3. Vendor Compliance & Tax ID":
             if "does not match po vendor" in detail:
                 corrections.append("Please correct the vendor name shown on the invoice.")
@@ -1098,11 +1099,20 @@ def build_vendor_notice(record):
             if "unit-price drift" in detail:
                 corrections.append("Please correct the unit price to the agreed amount.")
         elif name == "5. Tax Rate & Payment Terms":
-            if "tax rate" in detail or "tax amount" in detail:
+            if (
+                "tax amount variance" in detail
+                or "invoice tax rate is missing" in detail
+                or ("po tax " in detail and "invoice tax " in detail)
+            ):
                 corrections.append("Please correct the tax rate and tax amount on the invoice.")
-            if "payment terms shortened" in detail:
+            if (
+                "payment terms shortened" in detail
+                or "invoice payment terms are missing" in detail
+            ):
                 corrections.append("Please correct the payment terms shown on the invoice.")
 
+    if vendor_duplicate_note(record):
+        return None
     corrections = list(dict.fromkeys(corrections))
     if not corrections:
         return None
@@ -1114,7 +1124,22 @@ def build_vendor_notice(record):
     )
 
 
+def vendor_duplicate_note(record):
+    for name, outcome, detail in record.get("checks", []):
+        if name != "2. Duplicate & Split-Invoice Ledger":
+            continue
+        if outcome not in {"WARN", "FAIL"}:
+            continue
+        detail = str(detail).casefold()
+        if "already exists for this vendor" in detail or "possible duplicate of" in detail:
+            return "Internal note: Verify this invoice against the earlier invoice."
+    return None
+
+
 def vendor_escalation_note(record):
+    duplicate_note = vendor_duplicate_note(record)
+    if duplicate_note:
+        return duplicate_note
     escalations = []
     for name, outcome, detail in record.get("checks", []):
         detail = str(detail).casefold()

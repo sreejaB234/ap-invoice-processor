@@ -239,3 +239,94 @@ def test_missing_po_tax_warning_is_not_repeated(app_module):
     _, checks, _, _ = app.validate_invoice(extracted, app.po_df, [])
     tax_detail = next(detail for name, _, detail in checks if name == "5. Tax Rate & Payment Terms")
     assert tax_detail.count("Audit unavailable without a matched PO.") == 1
+
+
+def test_vendor_email_uses_only_flagged_checks_and_skips_matched_unit_price(app_module):
+    app = app_module
+    record = {
+        "invoice_number": "INV-1",
+        "vendor_name": "Vendor One",
+        "extracted": {"po_number": "PO-1"},
+        "checks": [
+            ("4. 3-Way Match & Price Drift", "PASS", "Unit-price drift +0.00% is within limit."),
+            (
+                "5. Tax Rate & Payment Terms",
+                "WARN",
+                "PO tax 7.00%; invoice tax 0.00%; tax amount variance $7.00.",
+            ),
+            ("3. Vendor Compliance & Tax ID", "PASS", "Approved vendor and tax ID verified."),
+        ],
+    }
+    email = app.build_vendor_notice(record)
+    assert "correct the tax rate and tax amount" in email
+    assert "unit price" not in email
+    assert "Approved vendor" not in email
+
+
+def test_vendor_email_does_not_report_passed_tax_when_terms_are_flagged(app_module):
+    app = app_module
+    record = {
+        "invoice_number": "INV-2",
+        "vendor_name": "Vendor Two",
+        "extracted": {"po_number": "PO-2"},
+        "checks": [
+            (
+                "5. Tax Rate & Payment Terms",
+                "WARN",
+                "Tax rate 0.00% matches PO rate. Payment terms shortened from Net 30 to Net 7.",
+            ),
+        ],
+    }
+    email = app.build_vendor_notice(record)
+    assert "correct the payment terms" in email
+    assert "tax rate" not in email
+
+
+@pytest.mark.parametrize(
+    "duplicate_check",
+    [
+        ("FAIL", "Invoice INV-1 already exists for this vendor as INV-0."),
+        ("WARN", "Possible duplicate of INV-0: same vendor, PO, amount, and date."),
+    ],
+)
+def test_duplicate_vendor_notification_is_internal_only(app_module, duplicate_check):
+    app = app_module
+    outcome, detail = duplicate_check
+    record = {
+        "invoice_number": "INV-1",
+        "vendor_name": "Vendor One",
+        "extracted": {"po_number": "PO-1"},
+        "checks": [
+            ("2. Duplicate & Split-Invoice Ledger", outcome, detail),
+            ("5. Tax Rate & Payment Terms", "WARN", "Tax rate differs."),
+        ],
+    }
+    assert app.build_vendor_notice(record) is None
+    assert app.vendor_escalation_note(record) == (
+        "Internal note: Verify this invoice against the earlier invoice."
+    )
+
+
+def test_missing_po_vendor_email_asks_once_with_requested_wording(app_module):
+    app = app_module
+    record = {
+        "invoice_number": "INV-1",
+        "vendor_name": "Vendor One",
+        "extracted": {"po_number": None},
+        "checks": [
+            (
+                "2. Duplicate & Split-Invoice Ledger",
+                "WARN",
+                "No exact or possible duplicate found. PO (missing) was not found.",
+            ),
+            (
+                "1. Schema & Math Integrity",
+                "WARN",
+                "Missing required invoice fields or invalid invoice date.",
+            ),
+        ],
+    }
+    email = app.build_vendor_notice(record)
+    assert email.count("Please send us the purchase order number for this invoice.") == 1
+    assert "correct purchase order number" not in email
+    assert "provide the purchase order number" not in email
