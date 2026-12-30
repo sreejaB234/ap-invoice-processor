@@ -366,6 +366,9 @@ def validate_invoice(
     def report_checks(stage_key, check_names):
         if not progress_callback:
             return
+        if stage_key == "erp_coding" and hard_reject:
+            progress_callback(stage_key, "SKIPPED", "Skipped because the invoice is blocked.")
+            return
         matching = [check for check in checks if check[0] in check_names]
         outcome = (
             "FAIL" if any(check[1] == "FAIL" for check in matching)
@@ -406,11 +409,12 @@ def validate_invoice(
         review_required = True
         issues.append("Invoice schema or date needs verification.")
     elif abs(arithmetic_gap) > MONEY_TOLERANCE:
-        checks.append(("1. Schema & Math Integrity", "WARN", f"Subtotal + tax differs from total by ${arithmetic_gap:,.2f}."))
+        direction = "lower" if arithmetic_gap > 0 else "higher"
+        checks.append(("1. Schema & Math Integrity", "WARN", f"Total is ${abs(arithmetic_gap):,.2f} {direction} than subtotal plus tax."))
         review_required = True
         issues.append(f"Invoice arithmetic variance: ${arithmetic_gap:,.2f}.")
     else:
-        checks.append(("1. Schema & Math Integrity", "PASS", f"Required fields and invoice arithmetic verified (variance ${arithmetic_gap:,.2f})."))
+        checks.append(("1. Schema & Math Integrity", "PASS", "Subtotal plus tax matches the total."))
     report_checks("integrity", {"1. Line Item Integrity", "1. Schema & Math Integrity"})
     stage_timings["capture"] = round((time.perf_counter() - stage_started) * 1000, 2)
     stage_started = time.perf_counter()
@@ -534,12 +538,19 @@ def validate_invoice(
         match_review_required = True
         issues.append("3-way quantity match requires human review.")
     elif quantity_exceeds(prior_billed_qty, qty, po_qty):
-        match_details.append(
-            f"Prior billed quantity {prior_billed_qty:g} + current {qty:g} = {cumulative_qty:g}, "
-            f"exceeding ordered quantity {po_qty:g}."
-        )
+        if quantity_exceeds(prior_billed_qty, qty, received_qty):
+            match_details.append(
+                f"Prior billed quantity {prior_billed_qty:g} + current {qty:g} = {cumulative_qty:g}, "
+                f"exceeding both ordered quantity {po_qty:g} and received quantity {received_qty:g}."
+            )
+            issues.append("Invoice quantity exceeds both ordered and received quantities.")
+        else:
+            match_details.append(
+                f"Prior billed quantity {prior_billed_qty:g} + current {qty:g} = {cumulative_qty:g}, "
+                f"exceeding ordered quantity {po_qty:g}."
+            )
+            issues.append("Invoice quantity exceeds ordered quantity.")
         match_hard_reject = True
-        issues.append("Invoice quantity exceeds ordered quantity.")
     elif quantity_exceeds(prior_billed_qty, qty, received_qty) and policy["strict_grn_quantity_check"]:
         match_details.append(
             f"Prior billed quantity {prior_billed_qty:g} + current {qty:g} = {cumulative_qty:g}, "
@@ -843,11 +854,16 @@ def render_pipeline(record=None, container=None, progress=None):
     check_map = {check[0]: check for check in (record or {}).get("checks", [])}
     steps = []
     for number, (stage_key, label) in enumerate(PIPELINE_STAGES, 1):
+        is_sample = (record or {}).get("source") == "Built-in scenario"
+        if stage_key == "extraction" and is_sample:
+            label = "Sample data loaded"
         if progress is not None:
             state, evidence = progress.get(stage_key, ("WAITING", "Waiting"))
         else:
             matching = [check_map[name] for name in check_groups[stage_key] if name in check_map]
-            if matching:
+            if stage_key == "erp_coding" and (record or {}).get("status") == "REJECTED":
+                state, evidence = "SKIPPED", "Skipped because the invoice is blocked."
+            elif matching:
                 state = (
                     "FAIL" if any(item[1] == "FAIL" for item in matching)
                     else "WARN" if any(item[1] == "WARN" for item in matching)
@@ -862,7 +878,14 @@ def render_pipeline(record=None, container=None, progress=None):
             "PASS": "stage-pass", "WARN": "stage-warn", "FAIL": "stage-fail",
             "RUNNING": "stage-running", "WAITING": "stage-waiting",
         }.get(state, "stage-waiting")
-        state_label = {"PASS": "Pass", "WARN": "Review", "FAIL": "Fail", "RUNNING": "Running", "WAITING": "Waiting"}.get(state, "Waiting")
+        state_label = {
+            "PASS": "Loaded" if stage_key == "extraction" and is_sample else "Pass",
+            "WARN": "Review",
+            "FAIL": "Fail",
+            "RUNNING": "Running",
+            "WAITING": "Waiting",
+            "SKIPPED": "Skipped",
+        }.get(state, "Waiting")
         steps.append(
             f'<div class="pipeline-step {state_class}">'
             f'<div class="pipeline-step-head"><span class="step-number">{number:02}</span>'
@@ -924,36 +947,93 @@ def render_three_way_match(record):
 
 
 def build_vendor_notice(record):
-    detail = record.get("details", {})
-    issues = [check[2] for check in record.get("checks", []) if check[1] in {"WARN", "FAIL"}]
-    if not issues:
-        issues = detail.get("issues", [])
-    po_matches = po_df[po_df["po_number"].astype(str) == str(record.get("po_number", ""))]
-    if not po_matches.empty:
-        po_unit_price = _money(po_matches.iloc[0]["unit_price"])
-        for item in (record.get("extracted") or {}).get("line_items", []):
-            if not isinstance(item, dict):
-                continue
-            invoice_unit_price = _money(item.get("unit_price"))
-            drift = ((invoice_unit_price - po_unit_price) / po_unit_price * 100) if po_unit_price else 0
-            if abs(drift) > 2:
-                issues.append(
-                    f"Line item '{item.get('description', 'Line item')}': invoice unit price "
-                    f"${invoice_unit_price:,.2f} vs PO ${po_unit_price:,.2f} ({drift:+.2f}%)."
-                )
+    checks = record.get("checks", [])
+    by_name = {name: (outcome, detail) for name, outcome, detail in checks}
+    corrections = []
+
+    for name, (outcome, detail) in by_name.items():
+        if outcome not in {"WARN", "FAIL"}:
+            continue
+        detail = detail.casefold()
+        if name == "1. Line Item Integrity":
+            if "no usable line items" in detail:
+                corrections.append("Please provide an itemized list of the goods or services billed.")
+            elif "subtotal is missing" in detail:
+                corrections.append("Please include the invoice subtotal.")
+            elif "differing from subtotal" in detail:
+                corrections.append("Please correct the line-item amounts so they add up to the invoice subtotal.")
+        elif name == "1. Schema & Math Integrity":
+            if "differs from total" in detail or "higher than subtotal plus tax" in detail or "lower than subtotal plus tax" in detail:
+                corrections.append("Please correct the invoice total so it equals the subtotal plus tax.")
+            elif "missing required" in detail:
+                extracted = record.get("extracted") or {}
+                missing_fields = []
+                if not extracted.get("invoice_number"):
+                    missing_fields.append("invoice number")
+                if not extracted.get("po_number"):
+                    missing_fields.append("purchase order number")
+                if not extracted.get("invoice_date"):
+                    missing_fields.append("invoice date")
+                else:
+                    try:
+                        datetime.strptime(str(extracted["invoice_date"]), "%Y-%m-%d")
+                    except ValueError:
+                        missing_fields.append("valid invoice date")
+                if extracted.get("total_amount") is None:
+                    missing_fields.append("invoice total")
+                if missing_fields:
+                    corrections.append("Please provide the " + ", ".join(missing_fields) + ".")
+        elif name == "2. Duplicate & Split-Invoice Ledger":
+            if "was not found" in detail:
+                corrections.append("Please provide the correct purchase order number.")
+        elif name == "3. Vendor Compliance & Tax ID":
+            if "does not match po vendor" in detail:
+                corrections.append("Please correct the vendor name shown on the invoice.")
+        elif name == "4. 3-Way Match & Price Drift":
+            if "exceeding both ordered quantity" in detail:
+                corrections.append("Please correct the billed quantity. It exceeds both the quantity ordered and the quantity received.")
+            elif "exceeding ordered quantity" in detail:
+                corrections.append("Please correct the billed quantity to match the quantity ordered.")
+            elif "exceeding received quantity" in detail or "exceeds received qty" in detail:
+                corrections.append("Please correct the billed quantity to match the quantity received.")
+            if "unit-price drift" in detail:
+                corrections.append("Please correct the unit price to the agreed amount.")
+        elif name == "5. Tax Rate & Payment Terms":
+            if "tax rate" in detail or "tax amount" in detail:
+                corrections.append("Please correct the tax rate and tax amount on the invoice.")
+            if "payment terms shortened" in detail:
+                corrections.append("Please correct the payment terms shown on the invoice.")
+
+    corrections = list(dict.fromkeys(corrections))
+    if not corrections:
+        return None
     return (
-        f"Subject: Action required for invoice {record.get('invoice_number', 'MISSING')} "
-        f"against PO {record.get('po_number', 'NONE')}\n\n"
+        f"Subject: Correction requested for invoice {record.get('invoice_number', 'MISSING')}\n\n"
         f"Hello {record.get('vendor_name', 'Vendor')},\n\n"
-        f"Our AP review identified the following discrepancy in your invoice for "
-        f"${_money(record.get('total_amount')):,.2f}:\n"
-        + "\n".join(f"- {issue}" for issue in issues)
-        + "\n\nPlease provide a corrected invoice or supporting documentation. "
-        "This notice is a draft for AP review and has not been sent."
+        + "\n".join(corrections)
+        + "\n\nPlease send a corrected invoice."
     )
 
 
+def vendor_escalation_note(record):
+    escalations = []
+    for name, outcome, detail in record.get("checks", []):
+        detail = str(detail).casefold()
+        if name == "3. Vendor Compliance & Tax ID" and outcome == "FAIL":
+            if "not approved" in detail:
+                escalations.append("Vendor is not approved.")
+            if "tax id" in detail and ("does not match" in detail or "mismatch" in detail):
+                escalations.append("Vendor tax ID mismatch.")
+        elif name == "2. Duplicate & Split-Invoice Ledger" and outcome == "FAIL" and "already exists for this vendor" in detail:
+            escalations.append("Exact duplicate invoice.")
+    return "Internal escalation required: " + " ".join(dict.fromkeys(escalations)) if escalations else None
+
+
 def render_vendor_notice(record):
+    escalation = vendor_escalation_note(record)
+    if escalation:
+        st.warning(escalation)
+        return
     has_discrepancies = any(
         outcome in {"WARN", "FAIL"}
         for _, outcome, _ in record.get("checks", [])
@@ -964,15 +1044,18 @@ def render_vendor_notice(record):
         )
         return
 
-    st.markdown("#### Vendor discrepancy notice · draft")
+    st.markdown("#### Vendor correction email")
     draft = build_vendor_notice(record)
+    if draft is None:
+        st.info("No specific vendor correction was identified; resolve the AP review before contacting the vendor.")
+        return
     st.text_area(
-        "Review or copy the generated notice",
+        "Copy the email",
         value=draft,
         height=180,
         key=f"vendor_notice_{record.get('run_id')}",
     )
-    st.markdown("**Copy generated notice**")
+    st.markdown("**Email text**")
     st.code(draft)
 
 
@@ -1015,7 +1098,19 @@ def render_workbench(record):
                     f"{candidate['po_number']} · {candidate['vendor_name']} · "
                     f"PO total ${candidate['po_amount']:,.2f}"
                 )
-    audit_tab, email_tab = st.tabs(["Audit trail", "Vendor email draft"])
+    has_discrepancies = any(
+        outcome in {"WARN", "FAIL"}
+        for _, outcome, _ in record.get("checks", [])
+    ) or bool((record.get("details") or {}).get("issues"))
+    email_tab_label = (
+        "Internal escalation"
+        if vendor_escalation_note(record)
+        else "Vendor email draft"
+        if (record.get("status") == "AUTO-APPROVED" and not has_discrepancies)
+        or build_vendor_notice(record)
+        else "Internal note"
+    )
+    audit_tab, email_tab = st.tabs(["Audit trail", email_tab_label])
     with audit_tab:
         render_audit_trail(record.get("checks", []))
         for entry in record.get("audit_trail", []):
@@ -1043,6 +1138,9 @@ st.markdown(
     [data-testid="stHeader"] { background: rgba(247,247,244,.95); }
     [data-testid="stSidebar"] { background: #111B35; }
     [data-testid="stSidebar"] * { color: #F8FAFC; }
+    [data-testid="stSidebar"] [data-testid="stSlider"] [data-baseweb="slider"] > div > div:first-child {
+      background: #52617E !important;
+    }
     [data-testid="stSidebar"] [data-testid="stBaseButton-secondary"] { background: transparent; border-color: #39445F; }
     [data-testid="stSidebar"] [data-testid="stBaseButton-primary"] { background: #4F46E5; border-color: #4F46E5; }
     .block-container { max-width: 1440px; padding-top: 2rem !important; }
@@ -1127,12 +1225,10 @@ with st.sidebar:
         "strict_grn_quantity_check": st.checkbox("Strict received-quantity check", True),
     }
 
-st.markdown('<div class="page-header"><h1>Invoice processing</h1><div class="page-subtitle">Document capture, deterministic review, and a clear next step.</div></div>', unsafe_allow_html=True)
-
-
-def start_live_progress(container):
+def start_live_progress(container, source=None):
     progress = {stage_key: ("WAITING", "Waiting") for stage_key, _ in PIPELINE_STAGES}
-    render_pipeline(container=container, progress=progress)
+    pipeline_record = {"source": source} if source else None
+    render_pipeline(record=pipeline_record, container=container, progress=progress)
 
     def update(stage_key, outcome, evidence):
         progress[stage_key] = (outcome, evidence)
@@ -1141,17 +1237,17 @@ def start_live_progress(container):
             following = PIPELINE_STAGES[position + 1][0]
             if progress[following][0] == "WAITING":
                 progress[following] = ("RUNNING", "In progress")
-        render_pipeline(container=container, progress=progress)
+        render_pipeline(record=pipeline_record, container=container, progress=progress)
 
     progress["extraction"] = ("RUNNING", "Reading invoice fields")
-    render_pipeline(container=container, progress=progress)
+    render_pipeline(record=pipeline_record, container=container, progress=progress)
     return update
 
 
 def process_source(filename, source, uploaded_file=None, pasted_text="", sample_payload=None):
     st.session_state["open_run_id"] = None
     timeline = st.empty()
-    update_progress = start_live_progress(timeline)
+    update_progress = start_live_progress(timeline, source=source)
     extracted = sample_payload or {}
     extraction_error = None
     if sample_payload is not None:
@@ -1193,18 +1289,18 @@ def process_source(filename, source, uploaded_file=None, pasted_text="", sample_
     st.rerun()
 
 if st.session_state["active_page"] == "Process":
-    st.markdown("### Start with a source invoice")
+    st.markdown('<div class="page-header"><h1>Invoice processing</h1><div class="page-subtitle">Document capture, deterministic review, and a clear next step.</div></div>', unsafe_allow_html=True)
+    st.markdown("### Upload a source invoice")
+    uploaded = st.file_uploader("Upload an invoice PDF", type=["pdf"], label_visibility="visible")
+    if st.button("Process PDF", type="primary", disabled=uploaded is None, width="stretch"):
+        process_source(uploaded.name, "PDF upload", uploaded_file=uploaded)
+
+    st.markdown("### Try a built-in scenario")
     sample_titles = ["Choose a scenario"] + [sample["title"] for sample in SAMPLE_INVOICES]
     selected_scenario = st.selectbox("Try a scenario", sample_titles)
-    scenario_col, upload_col = st.columns([1, 2], gap="large")
-    with scenario_col:
-        if st.button("Run selected scenario", type="primary", disabled=selected_scenario == sample_titles[0], width="stretch"):
-            sample = next(sample for sample in SAMPLE_INVOICES if sample["title"] == selected_scenario)
-            process_source(sample["filename"], "Built-in scenario", sample_payload=sample["payload"])
-    with upload_col:
-        uploaded = st.file_uploader("Upload an invoice PDF", type=["pdf"], label_visibility="visible")
-        if st.button("Process PDF", type="primary", disabled=uploaded is None, width="stretch"):
-            process_source(uploaded.name, "PDF upload", uploaded_file=uploaded)
+    if st.button("Run selected scenario", type="primary", disabled=selected_scenario == sample_titles[0], width="stretch"):
+        sample = next(sample for sample in SAMPLE_INVOICES if sample["title"] == selected_scenario)
+        process_source(sample["filename"], "Built-in scenario", sample_payload=sample["payload"])
     with st.expander("Paste invoice text", expanded=False):
         raw_text = st.text_area("Invoice text", height=170, placeholder="Vendor: ...\nInvoice Number: ...\nPO Number: ...")
         if st.button("Process pasted text", disabled=not raw_text.strip()):
@@ -1218,7 +1314,7 @@ if st.session_state["active_page"] == "Process":
         latest = history[0]
     render_workbench(latest)
 elif st.session_state["active_page"] == "Dashboard":
-    st.markdown("### Processing overview")
+    st.markdown('<div class="page-header"><h1>Dashboard</h1><div class="page-subtitle">Processing outcomes and invoice run history.</div></div>', unsafe_allow_html=True)
     processed = len(history)
     approved_count = sum(record.get("status") == "AUTO-APPROVED" for record in history)
     approved_pct = approved_count / processed * 100 if processed else 0.0
@@ -1281,8 +1377,7 @@ elif st.session_state["active_page"] == "Dashboard":
             st.session_state["confirm_demo_reset"] = False
             st.rerun()
 else:
-    st.markdown("### Purchase orders")
-    st.caption("Purchase-order master data with booked invoice balances and goods-received status.")
+    st.markdown('<div class="page-header"><h1>Purchase Orders</h1><div class="page-subtitle">Purchase-order master data, booked invoice balances, and goods-received status.</div></div>', unsafe_allow_html=True)
     search_po = st.text_input("Search POs, vendors, tax IDs, or cost centers")
     billed_by_po = {
         str(row["po_number"]): sum(
@@ -1303,4 +1398,25 @@ else:
     if search_po:
         mask = master.astype(str).apply(lambda column: column.str.contains(search_po, case=False, na=False)).any(axis=1)
         master = master[mask]
+    master = master.rename(
+        columns={
+            "po_number": "PO Number",
+            "vendor_name": "Vendor",
+            "vendor_tax_id": "Vendor Tax ID",
+            "gl_code": "GL Code",
+            "cost_center": "Cost Center",
+            "item_description": "Item Description",
+            "ordered_qty": "Ordered Quantity",
+            "received_qty": "Received Quantity",
+            "unit_price": "Unit Price",
+            "tax_rate_pct": "Tax Rate (%)",
+            "total_po_amount": "PO Total",
+            "payment_terms": "Payment Terms",
+            "early_payment_discount_terms": "Early Payment Discount Terms",
+            "approved_vendor": "Approved Vendor",
+            "prior_billed": "Prior Billed",
+            "remaining_open_balance": "Remaining Open Balance",
+            "grn_status": "Goods Received Status",
+        }
+    )
     st.dataframe(master, width="stretch", hide_index=True)
