@@ -11,7 +11,7 @@ streamlit run app.py
 
 The interface has three pages: Process for PDF/scenario/text input and the live decision timeline, Dashboard for metrics and searchable run history, and Purchase Orders for searchable master data and booked balances. Processed invoices include a source preview, PO/receipt/invoice comparison, audit trail, and vendor email draft.
 
-For AI-assisted extraction, configure `GEMINI_API_KEY` or `OPENAI_API_KEY` in Streamlit Secrets. PDF uploads use Gemini inline PDF data when `GEMINI_API_KEY` is configured; `GEMINI_MODEL` optionally selects the Gemini model and defaults to `gemini-3.8-flash`. Without keys, pasted text, text-based PDFs, and built-in scenarios use the local parser. A scanned PDF without Gemini credentials is sent to review with an extraction message.
+For AI-assisted extraction, configure `GEMINI_API_KEY` or `OPENAI_API_KEY` in Streamlit Secrets. PDF uploads use Gemini inline PDF data when `GEMINI_API_KEY` is configured; `GEMINI_MODEL` optionally selects the Gemini model and defaults to `gemini-3.8-flash`. Temporary Gemini errors are retried three times before trying `GEMINI_FALLBACK_MODEL` (default `gemini-3.5-flash-lite`). If both Gemini models fail, readable PDF text uses the local parser; scans without text are sent to review. Without keys, pasted text, text-based PDFs, and built-in scenarios use the local parser.
 
 Generate the sample PDFs with `python scripts/generate_samples.py`. The `samples/` files cover a clean match, both invoices in a split delivery that exceeds the received quantity, a unit-price increase, a renumbered duplicate, and an image-only scan with no PO number.
 
